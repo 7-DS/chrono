@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -127,7 +126,6 @@ private fun UptimeHostCard(row: UptimeRow, onClick: () -> Unit, onRefresh: () ->
         Row(verticalAlignment = Alignment.Top, modifier = Modifier.fillMaxWidth()) {
             Box(
                 modifier = Modifier
-                    .padding(top = 5.dp)
                     .size(11.dp)
                     .clip(RoundedCornerShape(99.dp))
                     .background(color)
@@ -145,7 +143,6 @@ private fun UptimeHostCard(row: UptimeRow, onClick: () -> Unit, onRefresh: () ->
                     UptimeMeta("7d", row.uptime7dLabel, DeckColors.Purple, Modifier.weight(1f))
                 }
             }
-            Spacer(Modifier.width(10.dp))
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 UptimeSwitch(row.monitoringEnabled, onMonitoringChange)
                 UptimeRefreshButton(onRefresh)
@@ -162,7 +159,6 @@ private fun UptimeToggleRow(title: String, detail: String, checked: Boolean, onC
                 Text(title, color = DeckColors.PrimaryText, fontSize = 15.sp, lineHeight = 17.sp, fontWeight = FontWeight.Black)
                 Text(detail, color = DeckColors.SecondaryText, fontSize = 12.sp, lineHeight = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
-            Spacer(Modifier.width(12.dp))
             UptimeSwitch(checked, onCheckedChange)
         }
     }

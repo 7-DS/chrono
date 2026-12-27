@@ -269,11 +269,11 @@ private fun HomeFilterRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 52.dp)
+            .height(52.dp)
             .clip(androidx.compose.foundation.shape.RoundedCornerShape(32.dp))
             .background(DeckColors.Surface)
             .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = 10.dp, vertical = 9.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -325,7 +325,7 @@ private fun CompactCounter(
 ) {
     Column(
         modifier = modifier
-            .heightIn(min = 58.dp)
+            .height(58.dp)
             .clip(androidx.compose.foundation.shape.RoundedCornerShape(24.dp))
             .background(DeckColors.Surface)
             .padding(horizontal = 13.dp, vertical = 9.dp)
@@ -346,7 +346,7 @@ private fun FleetCounters(total: Int, online: Int, offline: Int) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 42.dp)
+            .height(42.dp)
             .clip(androidx.compose.foundation.shape.RoundedCornerShape(21.dp))
             .background(DeckColors.Surface)
             .border(1.dp, DeckColors.CardStroke, androidx.compose.foundation.shape.RoundedCornerShape(21.dp))
@@ -367,7 +367,7 @@ private fun CounterSegment(label: String, value: String, color: Color, modifier:
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 28.dp)
+            .height(28.dp)
             .padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center
@@ -481,16 +481,12 @@ private fun ServerOverviewCard(
         val network = snapshot?.network?.primaryInterface
         val metricPlaceholderColor = DeckColors.SecondaryText.copy(alpha = 0.56f)
         Spacer(Modifier.height(10.dp))
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            TinyMeta(MetricSymbol.Cpu, if (hasCpu && cpu != null) "${cpu.cores} Cores" else "--", available = hasCpu && cpu != null, modifier = Modifier.weight(1f, fill = false))
-            TinyMeta(MetricSymbol.Memory, if (hasMemory && memory != null) MetricFormatters.megaBytesLabel(memory.usedMb.toFloat()) else "--", available = hasMemory && memory != null, modifier = Modifier.weight(1f, fill = false))
-            TinyMeta(MetricSymbol.Disk, if (hasDisk && disk != null) disk.homeUsageLabel() else "-- / --", available = hasDisk && disk != null, modifier = Modifier.weight(1f, fill = false))
+        Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+            TinyMeta(MetricSymbol.Cpu, if (hasCpu && cpu != null) "${cpu.cores} Cores" else "--", available = hasCpu && cpu != null)
+            TinyMeta(MetricSymbol.Memory, if (hasMemory && memory != null) MetricFormatters.megaBytesLabel(memory.usedMb.toFloat()) else "--", available = hasMemory && memory != null)
+            TinyMeta(MetricSymbol.Disk, if (hasDisk && disk != null) disk.homeUsageLabel() else "-- / --", available = hasDisk && disk != null)
             val uptimeText = snapshot?.uptime?.takeIf { it != "--" }?.compactUptime() ?: "--"
-            TinyMeta(MetricSymbol.Uptime, uptimeText, available = uptimeText != "--", modifier = Modifier.weight(1f, fill = false))
+            TinyMeta(MetricSymbol.Uptime, uptimeText, available = uptimeText != "--")
         }
         Spacer(Modifier.height(8.dp))
         Box(
@@ -664,7 +660,7 @@ private fun HomeRingMetric(
     available: Boolean = true
 ) {
     Column(
-        modifier = modifier.heightIn(min = HomeCardLayout.metricHeight),
+        modifier = modifier.height(HomeCardLayout.metricHeight),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(Modifier.height(HomeCardLayout.metricTitleHeight), contentAlignment = Alignment.Center) {
@@ -712,7 +708,7 @@ private fun HomeTextMetric(
     val valueColor = if (available) DeckColors.PrimaryText else DeckColors.SecondaryText.copy(alpha = 0.72f)
     val unitColor = if (available) DeckColors.SecondaryText else DeckColors.SecondaryText.copy(alpha = 0.56f)
     Column(
-        modifier = modifier.heightIn(min = HomeCardLayout.metricHeight),
+        modifier = modifier.height(HomeCardLayout.metricHeight),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(Modifier.height(HomeCardLayout.metricTitleHeight), contentAlignment = Alignment.Center) {
@@ -728,7 +724,7 @@ private fun HomeTextMetric(
         }
         Column(
             modifier = Modifier
-                .heightIn(min = HomeCardLayout.metricBodyHeight)
+                .height(HomeCardLayout.metricBodyHeight)
                 .fillMaxWidth(),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
@@ -746,27 +742,34 @@ private fun HomeValueLine(symbol: MetricSymbol, value: String, color: Color, val
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = HomeCardLayout.metricRowHeight),
+            .height(HomeCardLayout.metricRowHeight),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center
     ) {
-        Box(Modifier.width(20.dp), contentAlignment = Alignment.Center) {
-            MetricIcon(symbol, color, Modifier.size(16.dp))
-        }
-        Spacer(Modifier.width(2.dp))
-        Text(
-            amount,
-            color = valueColor,
-            fontSize = HomeCardLayout.metricValueSize,
-            lineHeight = 22.sp,
-            fontWeight = FontWeight.Normal,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-            modifier = Modifier.weight(1f, fill = false)
-        )
-        if (unit.isNotBlank()) {
-            Spacer(Modifier.width(2.dp))
+        Row(
+            modifier = Modifier.width(
+                HomeCardLayout.metricIconSlotWidth +
+                    HomeCardLayout.metricAmountWidth +
+                    4.dp +
+                    HomeCardLayout.metricUnitWidth
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Box(Modifier.width(HomeCardLayout.metricIconSlotWidth), contentAlignment = Alignment.Center) {
+                MetricIcon(symbol, color, Modifier.size(HomeCardLayout.metricIconSize))
+            }
+            Text(
+                amount,
+                color = valueColor,
+                fontSize = HomeCardLayout.metricValueSize,
+                lineHeight = 22.sp,
+                fontWeight = FontWeight.Normal,
+                maxLines = 1,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                modifier = Modifier.width(HomeCardLayout.metricAmountWidth)
+            )
+            Spacer(Modifier.width(4.dp))
             Text(
                 unit,
                 color = unitColor,
@@ -774,7 +777,8 @@ private fun HomeValueLine(symbol: MetricSymbol, value: String, color: Color, val
                 lineHeight = 12.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
-                overflow = TextOverflow.Clip
+                overflow = TextOverflow.Clip,
+                modifier = Modifier.width(HomeCardLayout.metricUnitWidth)
             )
         }
     }
@@ -912,9 +916,9 @@ private fun CpuPillGrid(percent: Int) {
 }
 
 @Composable
-private fun TinyMeta(symbol: MetricSymbol, text: String, available: Boolean = true, modifier: Modifier = Modifier) {
+private fun TinyMeta(symbol: MetricSymbol, text: String, available: Boolean = true) {
     val color = if (available) DeckColors.SecondaryText else DeckColors.SecondaryText.copy(alpha = 0.56f)
-    Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         MetricIcon(symbol, color, Modifier.size(18.dp))
         Text(text, color = color, fontSize = 15.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }

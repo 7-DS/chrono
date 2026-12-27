@@ -152,9 +152,7 @@ fun ServerDetailScreen(
             CircleIconButton("<", "Back", modifier = Modifier.size(64.dp), onClick = onBack)
             Text(
                 server.name,
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 12.dp),
+                modifier = Modifier.weight(1f),
                 color = DeckColors.PrimaryText,
                 fontSize = 28.sp,
                 fontWeight = FontWeight.Black,
@@ -381,9 +379,7 @@ fun ServerActivityScreen(
             CircleIconButton("<", "Back", modifier = Modifier.size(64.dp), onClick = onBack)
             Text(
                 "Activity",
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 12.dp),
+                modifier = Modifier.weight(1f),
                 color = DeckColors.PrimaryText,
                 fontSize = 28.sp,
                 fontWeight = FontWeight.Black,
@@ -498,9 +494,7 @@ private fun DetailToolScreen(
             CircleIconButton("<", "Back", modifier = Modifier.size(64.dp), onClick = onBack)
             Text(
                 tool.title,
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 12.dp),
+                modifier = Modifier.weight(1f),
                 color = DeckColors.PrimaryText,
                 fontSize = 28.sp,
                 fontWeight = FontWeight.Black,
@@ -736,7 +730,7 @@ private fun DetailActionTiles(
     onPortForward: () -> Unit
 ) {
     DeckCard(modifier = Modifier.fillMaxWidth(), radius = 22.dp, padding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
             DetailActionTile(DetailTileIcon.Terminal, "Terminal", DeckColors.Orange, Modifier.weight(1f), onTerminal)
             DetailActionTile(DetailTileIcon.Sftp, "SFTP", DeckColors.Cyan, Modifier.weight(1f), onSftp)
             DetailActionTile(DetailTileIcon.Process, "Process", DeckColors.Yellow, Modifier.weight(1f), onProcesses)
@@ -770,7 +764,7 @@ private fun DetailActionTile(
             .background(DeckColors.SurfaceMuted)
             .semantics { contentDescription = detailActionDescription(label) }
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = 2.dp, vertical = 8.dp),
+            .padding(horizontal = 6.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         DetailActionGlyph(icon, color, Modifier.size(18.dp))

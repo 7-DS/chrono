@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
@@ -149,8 +148,8 @@ private fun VnStatSplitBar(downloadBytes: Long, uploadBytes: Long) {
     // range (no sub-bucket time series), so a two-segment proportional bar is the graphical
     // representation of the period. Download uses MetricNetwork, upload uses MetricDisk to
     // match the per-direction lines below.
-    val downloadWeight = if (total <= 0L) 0.5f else (downloadBytes.toFloat() / total.toFloat()).coerceIn(0.02f, 0.98f)
-    val uploadWeight = if (total <= 0L) 0.5f else (1f - downloadWeight).coerceIn(0.02f, 0.98f)
+    val downloadWeight = if (total <= 0L) 1f else (downloadBytes.toFloat() / total.toFloat()).coerceIn(0.02f, 0.98f)
+    val uploadWeight = (1f - downloadWeight).coerceIn(0.02f, 0.98f)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -180,7 +179,6 @@ private fun VnStatLine(label: String, bytes: Long, totalBytes: Long, color: andr
     Column {
         Row(verticalAlignment = Alignment.Bottom) {
             Text(label, color = DeckColors.SecondaryText, fontSize = 16.sp, lineHeight = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            Spacer(Modifier.width(8.dp))
             Text(bytes.bytesLabelUi(), color = color, fontSize = 25.sp, lineHeight = 27.sp, fontWeight = FontWeight.Black, textAlign = TextAlign.End)
         }
         Spacer(Modifier.height(6.dp))

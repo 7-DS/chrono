@@ -26,7 +26,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -294,8 +293,7 @@ fun SegmentedPillControl(
                     color = DeckColors.PrimaryText,
                     fontSize = 17.sp,
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    maxLines = 1
                 )
             }
         }
@@ -322,14 +320,14 @@ fun MetricSummaryCard(
     color: Color,
     modifier: Modifier = Modifier
 ) {
-    DeckCard(modifier = modifier.heightIn(min = 126.dp), radius = 28.dp, padding = PaddingValues(18.dp)) {
-        Text(label, color = DeckColors.SecondaryText, fontSize = 22.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    DeckCard(modifier = modifier.height(126.dp), radius = 28.dp, padding = PaddingValues(18.dp)) {
+        Text(label, color = DeckColors.SecondaryText, fontSize = 22.sp, fontWeight = FontWeight.Medium)
         Spacer(Modifier.weight(1f))
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             Canvas(Modifier.size(18.dp)) {
                 drawCircle(color, radius = size.minDimension / 3)
             }
-            Text(value, color = DeckColors.PrimaryText, fontSize = 34.sp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(value, color = DeckColors.PrimaryText, fontSize = 34.sp, fontWeight = FontWeight.Black)
         }
     }
 }
@@ -465,34 +463,19 @@ fun BarChart(
     ) {
         values.forEachIndexed { index, value ->
             Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight(),
+                modifier = Modifier.weight(1f),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Bottom
             ) {
                 Box(
                     modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentAlignment = Alignment.BottomCenter
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(0.76f)
-                            .fillMaxHeight(value.coerceIn(0.08f, 1f))
-                            .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
-                            .background(color)
-                    )
-                }
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    labels.getOrElse(index) { "" },
-                    color = DeckColors.SecondaryText,
-                    fontSize = 16.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                        .fillMaxWidth(0.76f)
+                        .fillMaxHeight(value.coerceIn(0.08f, 1f))
+                        .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
+                        .background(color)
                 )
+                Spacer(Modifier.height(10.dp))
+                Text(labels.getOrElse(index) { "" }, color = DeckColors.SecondaryText, fontSize = 16.sp)
             }
         }
     }
@@ -532,7 +515,6 @@ fun InterfaceMetricCard(
     DeckCard(modifier = modifier.clickable(onClick = onClick), radius = 26.dp, padding = PaddingValues(horizontal = 14.dp, vertical = 14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(metric.name, color = DeckColors.PrimaryText, fontSize = 22.sp, lineHeight = 24.sp, fontWeight = FontWeight.Black, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.width(8.dp))
             Text(metric.address, color = DeckColors.SecondaryText, fontSize = 14.sp, lineHeight = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Spacer(Modifier.height(10.dp))
@@ -554,10 +536,10 @@ private fun InterfaceTrafficRow(upload: Boolean, speed: String, total: String, c
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 54.dp)
+            .height(54.dp)
             .clip(RoundedCornerShape(17.dp))
             .background(DeckColors.SurfaceMuted)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
@@ -599,20 +581,20 @@ private fun InterfaceMetricValue(label: String, alignEnd: Boolean) {
             maxLines = 1,
             textAlign = if (alignEnd) TextAlign.End else TextAlign.Start,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false)
+            modifier = Modifier.width(72.dp)
         )
-        if (unit.isNotBlank()) {
-            Spacer(Modifier.width(3.dp))
-            Text(
-                unit,
-                color = DeckColors.SecondaryText,
-                fontSize = 12.sp,
-                lineHeight = 14.sp,
-                fontWeight = FontWeight.Black,
-                maxLines = 1,
-                overflow = TextOverflow.Clip
-            )
-        }
+        Spacer(Modifier.width(3.dp))
+        Text(
+            unit,
+            color = DeckColors.SecondaryText,
+            fontSize = 12.sp,
+            lineHeight = 14.sp,
+            fontWeight = FontWeight.Black,
+            maxLines = 1,
+            overflow = TextOverflow.Clip,
+            textAlign = if (alignEnd) TextAlign.Start else TextAlign.Start,
+            modifier = Modifier.width(36.dp)
+        )
     }
 }
 
