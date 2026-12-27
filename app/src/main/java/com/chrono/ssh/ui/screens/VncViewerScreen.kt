@@ -9,11 +9,13 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -24,8 +26,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -59,9 +63,14 @@ import com.chrono.ssh.core.vnc.VncConfig
 import com.chrono.ssh.ui.design.CircleIconButton
 import com.chrono.ssh.ui.design.DeckCard
 import com.chrono.ssh.ui.design.DeckColors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
+import kotlin.math.abs
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -77,6 +86,9 @@ fun VncViewerScreen(
     val density = LocalDensity.current
     val touchSlop = ViewConfiguration.get(LocalView.current.context).scaledTouchSlop
     var client by remember(server.id) { mutableStateOf<VncClient?>(null) }
+    var isConnected by remember(server.id) { mutableStateOf(false) }
+    var isConnecting by remember(server.id) { mutableStateOf(false) }
+    var connectJob by remember(server.id) { mutableStateOf<Job?>(null) }
     var frame by remember(server.id) { mutableStateOf<Bitmap?>(null) }
     var status by remember(server.id) { mutableStateOf("Ready") }
     var remoteText by remember(server.id) { mutableStateOf("") }
@@ -87,14 +99,31 @@ fun VncViewerScreen(
     var viewerSize by remember { mutableStateOf(IntSize.Zero) }
     var activeForwardId by remember(server.id) { mutableStateOf<String?>(null) }
     var dragActive by remember(server.id) { mutableStateOf(false) }
-    var downPoint by remember(server.id) { mutableStateOf<Pair<Int, Int>?>(null) }
-    var downAtMillis by remember(server.id) { mutableStateOf(0L) }
+    var downScreenPoint by remember(server.id) { mutableStateOf<Pair<Float, Float>?>(null) }
+    var downAtMillis by remember(server.id) { mutableLongStateOf(0L) }
     val credential = server.credentialId?.let { id -> credentials.firstOrNull { it.id == id } }
+
+    // Ordered background dispatcher for pointer/key/clipboard writes so we never hit
+    // NetworkOnMainThreadException or ANRs while preserving strict on-wire event ordering.
+    val inputQueue = remember(server.id) { Channel<() -> Unit>(Channel.UNLIMITED) }
+    LaunchedEffect(inputQueue) {
+        withContext(Dispatchers.IO) {
+            for (action in inputQueue) {
+                runCatching { action() }
+            }
+        }
+    }
+
+    fun enqueueInput(action: () -> Unit) {
+        inputQueue.trySend(action)
+    }
 
     fun remotePoint(screenX: Float, screenY: Float): Pair<Int, Int>? {
         val bitmap = frame ?: return null
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return null
         val size = viewerSize.takeIf { it.width > 0 && it.height > 0 } ?: return null
         val scale = minOf(size.width / bitmap.width.toFloat(), size.height / bitmap.height.toFloat())
+        if (scale <= 0f) return null
         val drawnWidth = bitmap.width * scale
         val drawnHeight = bitmap.height * scale
         val left = (size.width - drawnWidth) / 2f
@@ -106,8 +135,10 @@ fun VncViewerScreen(
 
     fun screenPoint(remote: Pair<Int, Int>, hotspot: Pair<Int, Int>): IntOffset? {
         val bitmap = frame ?: return null
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return null
         val size = viewerSize.takeIf { it.width > 0 && it.height > 0 } ?: return null
         val scale = minOf(size.width / bitmap.width.toFloat(), size.height / bitmap.height.toFloat())
+        if (scale <= 0f) return null
         val drawnWidth = bitmap.width * scale
         val drawnHeight = bitmap.height * scale
         val left = (size.width - drawnWidth) / 2f
@@ -118,28 +149,42 @@ fun VncViewerScreen(
         )
     }
 
-    fun disconnect() {
-        client?.close()
+    fun disconnect(nextStatus: String = "Disconnected") {
+        connectJob?.cancel()
+        connectJob = null
+        val toClose = client
         client = null
-        activeForwardId?.let { forwardId ->
-            activeForwardId = null
-            scope.launch(Dispatchers.IO) { sshTransport.stopForward(forwardId) }
+        isConnected = false
+        isConnecting = false
+        val forwardToStop = activeForwardId
+        activeForwardId = null
+        if (toClose != null || forwardToStop != null) {
+            scope.launch(Dispatchers.IO) {
+                runCatching { toClose?.close() }
+                if (forwardToStop != null) {
+                    runCatching { sshTransport.stopForward(forwardToStop) }
+                }
+            }
         }
-        status = "Disconnected"
+        status = nextStatus
     }
 
     fun connect() {
-        if (client?.running == true) return
+        if (isConnected || isConnecting) return
         val passwordCredential = credential?.takeIf { it.type == CredentialType.Password && it.secretBacked }
         if (passwordCredential == null) {
             status = "Saved password required"
             onConnectionEvent(ConnectionEventLevel.Warning, "VNC requires a saved password credential.")
             return
         }
+        isConnecting = true
         status = "Connecting"
-        scope.launch(Dispatchers.IO) {
-            runCatching {
-                val password = onLoadCredentialPayload(passwordCredential)
+        bandwidthHint = null
+        val job = scope.launch {
+            var createdClient: VncClient? = null
+            var createdForwardId: String? = null
+            try {
+                val password = withContext(Dispatchers.IO) { onLoadCredentialPayload(passwordCredential) }
                 val nextClient = VncClient(VncConfig().apply {
                     passwordSupplier = { password }
                     usernameSupplier = { server.username }
@@ -150,62 +195,147 @@ fun VncViewerScreen(
                         16 -> ColorDepth.BPP_16_TRUE
                         else -> ColorDepth.BPP_24_TRUE
                     }
-                    onScreenUpdate = { bitmap -> frame = bitmap }
+                    onScreenUpdate = { bitmap ->
+                        scope.launch {
+                            if (client === createdClient) {
+                                frame = bitmap
+                            }
+                        }
+                    }
                     onCursorUpdate = { bitmap, hotX, hotY ->
-                        cursorBitmap = bitmap
-                        cursorHotspot = hotX to hotY
+                        scope.launch {
+                            if (client === createdClient) {
+                                cursorBitmap = bitmap
+                                cursorHotspot = hotX to hotY
+                            }
+                        }
                     }
                     onBandwidthSuggestion = { depth ->
-                        val hint = vncBandwidthHint(depth)
-                        bandwidthHint = hint
-                        onConnectionEvent(ConnectionEventLevel.Warning, hint)
+                        scope.launch {
+                            if (client === createdClient) {
+                                val hint = vncBandwidthHint(depth)
+                                bandwidthHint = hint
+                                onConnectionEvent(ConnectionEventLevel.Warning, hint)
+                            }
+                        }
                     }
                     onError = { error ->
-                        status = error.message ?: error::class.java.simpleName
-                        onConnectionEvent(ConnectionEventLevel.Error, "VNC failed: $status")
+                        scope.launch {
+                            if (client === createdClient) {
+                                val message = error.message ?: error::class.java.simpleName
+                                status = message
+                                isConnected = false
+                                isConnecting = false
+                                onConnectionEvent(ConnectionEventLevel.Error, "VNC failed: $message")
+                            }
+                        }
+                    }
+                    onDisconnected = {
+                        scope.launch {
+                            if (client === createdClient && isConnected) {
+                                disconnect("Disconnected")
+                            }
+                        }
                     }
                 })
+                createdClient = nextClient
                 client = nextClient
-                val (targetHost, targetPort) = if (server.vncConfig.tunnelOverSsh) {
-                    val forwardId = "viewer-${server.id}-${UUID.randomUUID()}"
-                    val forwardStatus = sshTransport.startLocalForward(
-                        profile = server.copy(port = server.vncConfig.sshBootstrapPort),
-                        credential = passwordCredential,
-                        rule = PortForwardRule(
-                            id = forwardId,
-                            serverId = server.id,
-                            type = PortForwardType.Local,
-                            localHost = "127.0.0.1",
-                            localPort = 0,
-                            remoteHost = server.host,
-                            remotePort = server.port,
-                            enabled = false,
-                            autoStart = false,
-                            label = "VNC ${server.name}"
+
+                val (targetHost, targetPort) = withContext(Dispatchers.IO) {
+                    if (server.vncConfig.tunnelOverSsh) {
+                        val forwardId = "viewer-${server.id}-${UUID.randomUUID()}"
+                        val forwardStatus = sshTransport.startLocalForward(
+                            profile = server.copy(port = server.vncConfig.sshBootstrapPort),
+                            credential = passwordCredential,
+                            rule = PortForwardRule(
+                                id = forwardId,
+                                serverId = server.id,
+                                type = PortForwardType.Local,
+                                localHost = "127.0.0.1",
+                                localPort = 0,
+                                remoteHost = server.host,
+                                remotePort = server.port,
+                                enabled = false,
+                                autoStart = false,
+                                label = "VNC ${server.name}"
+                            )
                         )
-                    )
-                    activeForwardId = forwardId
-                    "127.0.0.1" to (forwardStatus.boundAddress.substringAfterLast(":").toIntOrNull() ?: error("Tunnel did not return a local port."))
-                } else {
-                    server.host to server.port
+                        createdForwardId = forwardId
+                        val localPort = forwardStatus.boundAddress.substringAfterLast(":").toIntOrNull()
+                            ?: error("Tunnel did not return a local port.")
+                        "127.0.0.1" to localPort
+                    } else {
+                        server.host to server.port
+                    }
                 }
-                nextClient.start(targetHost, targetPort)
-                status = "Connected"
-                onConnectionEvent(ConnectionEventLevel.Success, "VNC connected to ${server.host}:${server.port}.")
-            }.onFailure { error ->
-                status = error.message ?: error::class.java.simpleName
-                onConnectionEvent(ConnectionEventLevel.Error, "VNC failed: $status")
-                disconnect()
+                activeForwardId = createdForwardId
+                withContext(Dispatchers.IO) {
+                    nextClient.start(targetHost, targetPort)
+                }
+                if (client === nextClient && nextClient.running) {
+                    isConnected = true
+                    isConnecting = false
+                    status = "Connected"
+                    onConnectionEvent(ConnectionEventLevel.Success, "VNC connected to ${server.host}:${server.port}.")
+                }
+            } catch (e: CancellationException) {
+                val toClose = createdClient
+                val forwardToStop = createdForwardId
+                withContext(Dispatchers.IO) {
+                    runCatching { toClose?.close() }
+                    if (forwardToStop != null) runCatching { sshTransport.stopForward(forwardToStop) }
+                }
+                throw e
+            } catch (error: Exception) {
+                val message = error.message ?: error::class.java.simpleName
+                onConnectionEvent(ConnectionEventLevel.Error, "VNC failed: $message")
+                val toClose = createdClient
+                val forwardToStop = createdForwardId ?: activeForwardId
+                client = null
+                activeForwardId = null
+                isConnected = false
+                isConnecting = false
+                status = message
+                withContext(Dispatchers.IO) {
+                    runCatching { toClose?.close() }
+                    if (forwardToStop != null) runCatching { sshTransport.stopForward(forwardToStop) }
+                }
+            }
+        }
+        connectJob = job
+    }
+
+    LaunchedEffect(server.id) { connect() }
+
+    DisposableEffect(server.id) {
+        onDispose {
+            inputQueue.close()
+            connectJob?.cancel()
+            val toClose = client
+            val forwardToStop = activeForwardId
+            client = null
+            activeForwardId = null
+            if (toClose != null || forwardToStop != null) {
+                Thread({
+                    runCatching { toClose?.close() }
+                    if (forwardToStop != null) {
+                        kotlinx.coroutines.runBlocking {
+                            runCatching { sshTransport.stopForward(forwardToStop) }
+                        }
+                    }
+                }, "vnc-dispose").apply { isDaemon = true; start() }
             }
         }
     }
 
-    LaunchedEffect(server.id) { connect() }
+    val activeSession = isConnected || isConnecting
 
     Column(
         Modifier
             .fillMaxSize()
             .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding()
             .padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -216,8 +346,9 @@ fun VncViewerScreen(
                 Text(server.name, color = DeckColors.PrimaryText, fontSize = 24.sp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text("VNC ${server.host}:${server.port} · $status", color = DeckColors.SecondaryText, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            CircleIconButton(if (client?.running == true) "x" else "play", if (client?.running == true) "Disconnect" else "Connect", modifier = Modifier.size(50.dp)) {
-                if (client?.running == true) disconnect() else connect()
+            Spacer(Modifier.width(12.dp))
+            CircleIconButton(if (activeSession) "x" else "play", if (activeSession) "Disconnect" else "Connect", modifier = Modifier.size(50.dp)) {
+                if (activeSession) disconnect() else connect()
             }
         }
 
@@ -231,58 +362,66 @@ fun VncViewerScreen(
                 .onSizeChanged { viewerSize = it }
                 .pointerInteropFilter { event ->
                     if (server.vncConfig.viewOnly) return@pointerInteropFilter false
+                    val activeClient = client ?: return@pointerInteropFilter false
                     val remote = remotePoint(event.x, event.y) ?: return@pointerInteropFilter false
                     when (event.actionMasked) {
                         MotionEvent.ACTION_DOWN -> {
-                            downPoint = remote
+                            downScreenPoint = event.x to event.y
                             downAtMillis = event.eventTime
                             dragActive = false
-                            client?.moveMouse(remote.first, remote.second)
                             lastRemotePoint = remote
+                            enqueueInput { activeClient.moveMouse(remote.first, remote.second) }
                             true
                         }
                         MotionEvent.ACTION_MOVE -> {
-                            val start = downPoint
-                            if (!dragActive && start != null && (kotlin.math.abs(remote.first - start.first) > touchSlop || kotlin.math.abs(remote.second - start.second) > touchSlop)) {
+                            val start = downScreenPoint
+                            if (!dragActive && start != null && (abs(event.x - start.first) > touchSlop || abs(event.y - start.second) > touchSlop)) {
                                 dragActive = true
-                                client?.updateMouseButton(1, true)
+                                enqueueInput { activeClient.updateMouseButton(1, true) }
                             }
-                            client?.moveMouse(remote.first, remote.second)
                             lastRemotePoint = remote
+                            enqueueInput { activeClient.moveMouse(remote.first, remote.second) }
                             true
                         }
                         MotionEvent.ACTION_UP -> {
-                            client?.moveMouse(remote.first, remote.second)
+                            val wasDrag = dragActive
+                            val isLongPress = event.eventTime - downAtMillis >= ViewConfiguration.getLongPressTimeout()
                             lastRemotePoint = remote
-                            if (dragActive) {
-                                client?.updateMouseButton(1, false)
-                            } else if (event.eventTime - downAtMillis >= ViewConfiguration.getLongPressTimeout()) {
-                                client?.click(3)
-                            } else {
-                                client?.click(1)
+                            enqueueInput {
+                                activeClient.moveMouse(remote.first, remote.second)
+                                when {
+                                    wasDrag -> activeClient.updateMouseButton(1, false)
+                                    isLongPress -> activeClient.click(3)
+                                    else -> activeClient.click(1)
+                                }
                             }
                             dragActive = false
-                            downPoint = null
+                            downScreenPoint = null
                             true
                         }
                         MotionEvent.ACTION_CANCEL -> {
-                            if (dragActive) client?.updateMouseButton(1, false)
+                            val wasDrag = dragActive
+                            if (wasDrag) enqueueInput { activeClient.updateMouseButton(1, false) }
                             dragActive = false
-                            downPoint = null
+                            downScreenPoint = null
                             true
                         }
                         MotionEvent.ACTION_SCROLL -> {
                             val wheelButton = if (event.getAxisValue(MotionEvent.AXIS_VSCROLL) > 0f) 4 else 5
-                            client?.moveMouse(remote.first, remote.second)
                             lastRemotePoint = remote
-                            client?.click(wheelButton)
+                            enqueueInput {
+                                activeClient.moveMouse(remote.first, remote.second)
+                                activeClient.click(wheelButton)
+                            }
                             true
                         }
                         MotionEvent.ACTION_BUTTON_PRESS -> {
                             if (event.actionButton == MotionEvent.BUTTON_SECONDARY) {
-                                client?.moveMouse(remote.first, remote.second)
                                 lastRemotePoint = remote
-                                client?.click(3)
+                                enqueueInput {
+                                    activeClient.moveMouse(remote.first, remote.second)
+                                    activeClient.click(3)
+                                }
                                 true
                             } else {
                                 false
@@ -294,7 +433,7 @@ fun VncViewerScreen(
             contentAlignment = Alignment.Center
         ) {
             val bitmap = frame
-            if (bitmap == null) {
+            if (bitmap == null || bitmap.isRecycled) {
                 Text(status, color = DeckColors.SecondaryText, fontSize = 14.sp)
             } else {
                 Image(
@@ -305,11 +444,12 @@ fun VncViewerScreen(
                 )
                 val cursor = cursorBitmap
                 val cursorAt = lastRemotePoint?.let { screenPoint(it, cursorHotspot) }
-                if (cursor != null && cursorAt != null) {
+                if (cursor != null && !cursor.isRecycled && cursorAt != null) {
                     Image(
                         bitmap = cursor.asImageBitmap(),
                         contentDescription = "Remote cursor",
                         modifier = Modifier
+                            .align(Alignment.TopStart)
                             .offset { cursorAt }
                             .size(
                                 width = with(density) { cursor.width.toDp() },
@@ -320,34 +460,42 @@ fun VncViewerScreen(
             }
         }
 
-        DeckCard(padding = androidx.compose.foundation.layout.PaddingValues(12.dp), radius = 18.dp) {
+        DeckCard(padding = PaddingValues(12.dp), radius = 18.dp) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 bandwidthHint?.let { hint ->
                     Text(hint, color = DeckColors.SecondaryText, fontSize = 12.sp)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = remoteText,
-                    onValueChange = { remoteText = it },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true,
-                    label = { Text("Send text") },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = DeckColors.PrimaryText,
-                        unfocusedTextColor = DeckColors.PrimaryText,
-                        focusedBorderColor = DeckColors.Cyan,
-                        unfocusedBorderColor = DeckColors.CardStroke,
-                        focusedLabelColor = DeckColors.SecondaryText,
-                        unfocusedLabelColor = DeckColors.SecondaryText,
-                        cursorColor = DeckColors.Cyan
+                    OutlinedTextField(
+                        value = remoteText,
+                        onValueChange = { remoteText = it },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        label = { Text("Send text") },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = DeckColors.PrimaryText,
+                            unfocusedTextColor = DeckColors.PrimaryText,
+                            focusedBorderColor = DeckColors.Cyan,
+                            unfocusedBorderColor = DeckColors.CardStroke,
+                            focusedLabelColor = DeckColors.SecondaryText,
+                            unfocusedLabelColor = DeckColors.SecondaryText,
+                            cursorColor = DeckColors.Cyan
+                        )
                     )
-                )
-                CircleIconButton("send", "Type text", modifier = Modifier.size(48.dp)) {
-                    if (!server.vncConfig.viewOnly) client?.typeText(remoteText)
-                }
-                CircleIconButton("clip", "Set remote clipboard", modifier = Modifier.size(48.dp)) {
-                    if (!server.vncConfig.viewOnly) client?.copyText(remoteText)
-                }
+                    CircleIconButton("send", "Type text", modifier = Modifier.size(48.dp)) {
+                        val activeClient = client
+                        val text = remoteText
+                        if (!server.vncConfig.viewOnly && activeClient != null && text.isNotEmpty()) {
+                            enqueueInput { activeClient.typeText(text) }
+                        }
+                    }
+                    CircleIconButton("clip", "Set remote clipboard", modifier = Modifier.size(48.dp)) {
+                        val activeClient = client
+                        val text = remoteText
+                        if (!server.vncConfig.viewOnly && activeClient != null) {
+                            enqueueInput { activeClient.copyText(text) }
+                        }
+                    }
                 }
             }
         }

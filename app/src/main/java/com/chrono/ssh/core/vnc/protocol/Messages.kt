@@ -5,6 +5,10 @@ import java.io.DataOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 
+internal const val MAX_VNC_NAME_BYTES = 64 * 1024
+internal const val MAX_VNC_ERROR_BYTES = 64 * 1024
+internal const val MAX_VNC_CUT_TEXT_BYTES = 4 * 1024 * 1024
+
 /** Marker interface for messages that can be serialized. */
 interface Encodable {
     fun encode(out: OutputStream)
@@ -91,9 +95,12 @@ data class ServerInit(
             val h = d.readUnsignedShort()
             val pf = PixelFormat.decode(input)
             val nameLen = d.readInt()
+            if (nameLen < 0 || nameLen > MAX_VNC_NAME_BYTES) {
+                throw VncException("Invalid desktop name length: $nameLen")
+            }
             val nameBytes = ByteArray(nameLen)
             d.readFully(nameBytes)
-            return ServerInit(w, h, pf, String(nameBytes, Charsets.US_ASCII))
+            return ServerInit(w, h, pf, String(nameBytes, Charsets.UTF_8))
         }
     }
 }
@@ -158,10 +165,10 @@ class FramebufferUpdateRequest(
         val d = DataOutputStream(out)
         d.writeByte(3) // message type
         d.writeBoolean(incremental)
-        d.writeShort(x)
-        d.writeShort(y)
-        d.writeShort(width)
-        d.writeShort(height)
+        d.writeShort(x.coerceIn(0, 0xFFFF))
+        d.writeShort(y.coerceIn(0, 0xFFFF))
+        d.writeShort(width.coerceIn(0, 0xFFFF))
+        d.writeShort(height.coerceIn(0, 0xFFFF))
     }
 }
 
@@ -186,9 +193,9 @@ class PointerEvent(
     override fun encode(out: OutputStream) {
         val d = DataOutputStream(out)
         d.writeByte(5) // message type
-        d.writeByte(buttonMask)
-        d.writeShort(x)
-        d.writeShort(y)
+        d.writeByte(buttonMask and 0xFF)
+        d.writeShort(x.coerceIn(0, 0xFFFF))
+        d.writeShort(y.coerceIn(0, 0xFFFF))
     }
 }
 
@@ -258,7 +265,10 @@ object ServerCutText {
         d.readUnsignedByte() // type byte
         d.readFully(ByteArray(3)) // padding
         val length = d.readInt()
-        if (length <= 0) return ""
+        if (length < 0 || length > MAX_VNC_CUT_TEXT_BYTES) {
+            throw VncException("Invalid ServerCutText length: $length")
+        }
+        if (length == 0) return ""
         val bytes = ByteArray(length)
         d.readFully(bytes)
         return String(bytes, Charsets.ISO_8859_1)

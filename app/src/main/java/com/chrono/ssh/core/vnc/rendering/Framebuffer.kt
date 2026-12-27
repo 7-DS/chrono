@@ -3,7 +3,6 @@ package com.chrono.ssh.core.vnc.rendering
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.Rect
 import com.chrono.ssh.core.vnc.VncSession
 import com.chrono.ssh.core.vnc.protocol.ColorMapEntry
 import com.chrono.ssh.core.vnc.protocol.Encoding
@@ -12,6 +11,8 @@ import com.chrono.ssh.core.vnc.protocol.PixelFormat
 import com.chrono.ssh.core.vnc.protocol.Rectangle
 import com.chrono.ssh.core.vnc.protocol.SetColorMapEntries
 import com.chrono.ssh.core.vnc.protocol.VncException
+import java.io.ByteArrayInputStream
+import java.io.Closeable
 import java.io.DataInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -20,24 +21,26 @@ import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.Inflater
 
+private const val MAX_RRE_SUBRECTS = 200_000
+private const val MAX_COMPRESSED_BYTES = 64 * 1024 * 1024
+private const val MAX_CURSOR_DIMENSION = 1024
+
 /**
  * Manages the VNC framebuffer as an Android Bitmap.
  * Renderers decode VNC encoding formats and paint pixels onto the bitmap.
  */
-class Framebuffer(private val session: VncSession) {
+class Framebuffer(private val session: VncSession) : Closeable {
 
     private val colorMap = ConcurrentHashMap<Long, ColorMapEntry>()
     private var frame: Bitmap = Bitmap.createBitmap(
-        session.framebufferWidth,
-        session.framebufferHeight,
+        session.framebufferWidth.coerceAtLeast(1),
+        session.framebufferHeight.coerceAtLeast(1),
         Bitmap.Config.ARGB_8888,
     )
     private val canvas = Canvas(frame)
     private val paint = Paint()
 
     // RFB defines separate session-continuous zlib streams per encoding.
-    // Do NOT share one inflater between ZLIB and ZRLE — their streams are
-    // distinct, and resetting input between rects corrupts both encodings.
     private val zlibInflater = Inflater()
     private val zlibReader = InflaterReader(zlibInflater)
     private val zrleInflater = Inflater()
@@ -47,25 +50,49 @@ class Framebuffer(private val session: VncSession) {
     private var rawBuf = ByteArray(0)
     private var pixelBuf = IntArray(0)
 
-    fun processUpdate(update: FramebufferUpdate) {
-        val input = session.inputStream
+    fun processUpdate(update: FramebufferUpdate, input: InputStream = session.inputStream) {
         try {
-            session.lastUpdateHadRectangles = update.numberOfRectangles > 0
+            var pixelsChanged = false
             for (i in 0 until update.numberOfRectangles) {
                 val rect = Rectangle.decode(input)
                 when (rect.encoding) {
-                    Encoding.DESKTOP_SIZE -> resizeFramebuffer(rect)
-                    Encoding.RAW -> renderRaw(input, rect.x, rect.y, rect.width, rect.height)
-                    Encoding.COPYRECT -> renderCopyRect(input, rect)
-                    Encoding.RRE -> renderRre(input, rect)
-                    Encoding.HEXTILE -> renderHextile(input, rect)
-                    Encoding.ZLIB -> renderZlib(input, rect)
-                    Encoding.ZRLE -> renderZrle(input, rect)
+                    Encoding.DESKTOP_SIZE -> {
+                        if (resizeFramebuffer(rect)) {
+                            pixelsChanged = true
+                        }
+                    }
+                    Encoding.RAW -> {
+                        renderRaw(input, rect.x, rect.y, rect.width, rect.height)
+                        pixelsChanged = true
+                    }
+                    Encoding.COPYRECT -> {
+                        renderCopyRect(input, rect)
+                        pixelsChanged = true
+                    }
+                    Encoding.RRE -> {
+                        renderRre(input, rect)
+                        pixelsChanged = true
+                    }
+                    Encoding.HEXTILE -> {
+                        renderHextile(input, rect)
+                        pixelsChanged = true
+                    }
+                    Encoding.ZLIB -> {
+                        renderZlib(input, rect)
+                        pixelsChanged = true
+                    }
+                    Encoding.ZRLE -> {
+                        renderZrle(input, rect)
+                        pixelsChanged = true
+                    }
                     Encoding.CURSOR -> renderCursor(input, rect)
                     null -> throw VncException("Unsupported encoding in rectangle")
                 }
             }
-            notifyUpdate()
+            session.lastUpdateHadRectangles = pixelsChanged
+            if (pixelsChanged) {
+                notifyUpdate()
+            }
             session.framebufferUpdated()
         } catch (e: IOException) {
             throw VncException("Framebuffer update failed", e)
@@ -81,30 +108,58 @@ class Framebuffer(private val session: VncSession) {
     private fun notifyUpdate() {
         val listener = session.config.onScreenUpdate ?: return
         // Copy the bitmap for thread-safe delivery to the UI
-        listener(frame.copy(Bitmap.Config.ARGB_8888, false))
+        if (!frame.isRecycled) {
+            listener(frame.copy(Bitmap.Config.ARGB_8888, false))
+        }
     }
 
-    private fun resizeFramebuffer(rect: Rectangle) {
+    private fun resizeFramebuffer(rect: Rectangle): Boolean {
         val w = rect.width
         val h = rect.height
+        if (w <= 0 || h <= 0) return false
         session.framebufferWidth = w
         session.framebufferHeight = h
+        session.needsFullRefresh = true
         val old = frame
-        frame = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val newCanvas = Canvas(frame)
-        newCanvas.drawBitmap(old, 0f, 0f, null)
+        val next = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val newCanvas = Canvas(next)
+        if (!old.isRecycled) {
+            newCanvas.drawBitmap(old, 0f, 0f, null)
+        }
+        frame = next
         canvas.setBitmap(frame)
-        old.recycle()
+        if (!old.isRecycled) {
+            old.recycle()
+        }
+        return true
+    }
+
+    private fun requirePixelFormat(): PixelFormat {
+        return session.pixelFormat ?: throw VncException("Pixel format not initialized")
+    }
+
+    private fun rectWithinFrame(x: Int, y: Int, w: Int, h: Int): Boolean {
+        if (w <= 0 || h <= 0) return false
+        return x >= 0 && y >= 0 && x <= frame.width - w && y <= frame.height - h
+    }
+
+    private fun checkedPixelCount(w: Int, h: Int): Int {
+        if (w <= 0 || h <= 0) return 0
+        val count = w.toLong() * h.toLong()
+        if (count > Int.MAX_VALUE / 4) {
+            throw VncException("Framebuffer rectangle too large: ${w}x$h")
+        }
+        return count.toInt()
     }
 
     // ---- Raw encoding ----
 
     private fun renderRaw(input: InputStream, x: Int, y: Int, w: Int, h: Int) {
-        val pf = session.pixelFormat!!
-        val numPixels = w * h
+        if (w <= 0 || h <= 0) return
+        val pf = requirePixelFormat()
+        val numPixels = checkedPixelCount(w, h)
         val numBytes = numPixels * pf.bytesPerPixel
 
-        // Fast path: 32bpp LE true-color with standard shifts (BGRX byte order = ARGB_8888)
         if (pf.bitsPerPixel == 32 && !pf.bigEndian && pf.trueColor &&
             pf.redMax == 255 && pf.greenMax == 255 && pf.blueMax == 255 &&
             pf.redShift == 16 && pf.greenShift == 8 && pf.blueShift == 0
@@ -113,44 +168,41 @@ class Framebuffer(private val session: VncSession) {
             return
         }
 
-        // Generic slow path for other pixel formats
-        renderRawGeneric(input, x, y, w, h, pf)
+        renderRawGeneric(input, x, y, w, h, pf, numPixels)
     }
 
     private fun renderRawFast32(
         input: InputStream, x: Int, y: Int, w: Int, h: Int,
         numPixels: Int, numBytes: Int,
     ) {
-        // Ensure buffers are large enough
         if (rawBuf.size < numBytes) rawBuf = ByteArray(numBytes)
         if (pixelBuf.size < numPixels) pixelBuf = IntArray(numPixels)
 
-        // Bulk read all pixel bytes
         readFully(input, rawBuf, numBytes)
 
-        // Convert BGRX bytes to ARGB_8888 ints using ByteBuffer
         val bb = ByteBuffer.wrap(rawBuf, 0, numBytes).order(ByteOrder.LITTLE_ENDIAN)
         bb.asIntBuffer().get(pixelBuf, 0, numPixels)
 
-        // Set alpha to 0xFF for each pixel (X11 sends 0x00 in the alpha byte)
         for (i in 0 until numPixels) {
             pixelBuf[i] = pixelBuf[i] or 0xFF000000.toInt()
         }
 
-        // Bulk write to bitmap
-        frame.setPixels(pixelBuf, 0, w, x, y, w, h)
+        if (rectWithinFrame(x, y, w, h)) {
+            frame.setPixels(pixelBuf, 0, w, x, y, w, h)
+        }
     }
 
     private fun renderRawGeneric(
-        input: InputStream, x: Int, y: Int, w: Int, h: Int, pf: PixelFormat,
+        input: InputStream, x: Int, y: Int, w: Int, h: Int, pf: PixelFormat, numPixels: Int,
     ) {
-        val numPixels = w * h
         if (pixelBuf.size < numPixels) pixelBuf = IntArray(numPixels)
 
         for (i in 0 until numPixels) {
             pixelBuf[i] = decodePixelColor(input, pf)
         }
-        frame.setPixels(pixelBuf, 0, w, x, y, w, h)
+        if (rectWithinFrame(x, y, w, h)) {
+            frame.setPixels(pixelBuf, 0, w, x, y, w, h)
+        }
     }
 
     // ---- CopyRect encoding ----
@@ -159,17 +211,25 @@ class Framebuffer(private val session: VncSession) {
         val d = DataInputStream(input)
         val srcX = d.readUnsignedShort()
         val srcY = d.readUnsignedShort()
+        if (!rectWithinFrame(srcX, srcY, rect.width, rect.height)) return
+        if (!rectWithinFrame(rect.x, rect.y, rect.width, rect.height)) return
         val src = Bitmap.createBitmap(frame, srcX, srcY, rect.width, rect.height)
-        canvas.drawBitmap(src, rect.x.toFloat(), rect.y.toFloat(), null)
-        src.recycle()
+        try {
+            canvas.drawBitmap(src, rect.x.toFloat(), rect.y.toFloat(), null)
+        } finally {
+            src.recycle()
+        }
     }
 
     // ---- RRE encoding ----
 
     private fun renderRre(input: InputStream, rect: Rectangle) {
         val d = DataInputStream(input)
-        val pf = session.pixelFormat!!
+        val pf = requirePixelFormat()
         val numSubrects = d.readInt()
+        if (numSubrects < 0 || numSubrects > MAX_RRE_SUBRECTS) {
+            throw VncException("Invalid RRE subrect count: $numSubrects")
+        }
         val bgColor = decodePixelColor(input, pf)
 
         paint.color = bgColor
@@ -198,7 +258,7 @@ class Framebuffer(private val session: VncSession) {
 
     private fun renderHextile(input: InputStream, rect: Rectangle) {
         val d = DataInputStream(input)
-        val pf = session.pixelFormat!!
+        val pf = requirePixelFormat()
         val tileSize = 16
 
         val hTiles = (rect.width + tileSize - 1) / tileSize
@@ -268,12 +328,12 @@ class Framebuffer(private val session: VncSession) {
     private fun renderZlib(input: InputStream, rect: Rectangle) {
         val d = DataInputStream(input)
         val compressedLen = d.readInt()
+        if (compressedLen < 0 || compressedLen > MAX_COMPRESSED_BYTES) {
+            throw VncException("Invalid ZLIB compressed length: $compressedLen")
+        }
         val compressed = ByteArray(compressedLen)
         d.readFully(compressed)
 
-        // ZLIB is a single session-continuous zlib stream carrying raw pixels.
-        // Feed this rect's compressed bytes into the reader and pull exactly
-        // w*h*bpp bytes back out via the existing renderRaw path.
         zlibReader.addCompressed(compressed)
         renderRaw(zlibReader, rect.x, rect.y, rect.width, rect.height)
     }
@@ -283,11 +343,14 @@ class Framebuffer(private val session: VncSession) {
     private fun renderZrle(input: InputStream, rect: Rectangle) {
         val d = DataInputStream(input)
         val compressedLen = d.readInt()
+        if (compressedLen < 0 || compressedLen > MAX_COMPRESSED_BYTES) {
+            throw VncException("Invalid ZRLE compressed length: $compressedLen")
+        }
         val compressed = ByteArray(compressedLen)
         d.readFully(compressed)
         zrleReader.addCompressed(compressed)
 
-        val pf = session.pixelFormat!!
+        val pf = requirePixelFormat()
         val tileSize = 64
         val hTiles = (rect.width + tileSize - 1) / tileSize
         val vTiles = (rect.height + tileSize - 1) / tileSize
@@ -306,24 +369,22 @@ class Framebuffer(private val session: VncSession) {
     private fun decodeZrleTile(pf: PixelFormat, tx: Int, ty: Int, tw: Int, th: Int) {
         val subencoding = zrleReader.read()
         if (subencoding < 0) throw IOException("ZRLE underflow reading subencoding")
-        val numPixels = tw * th
+        val numPixels = checkedPixelCount(tw, th)
+        if (numPixels <= 0) return
 
         when {
             subencoding == 0 -> {
-                // Raw CPIXEL stream.
                 if (pixelBuf.size < numPixels) pixelBuf = IntArray(numPixels)
                 for (i in 0 until numPixels) pixelBuf[i] = readCpixel(pf)
-                frame.setPixels(pixelBuf, 0, tw, tx, ty, tw, th)
+                if (rectWithinFrame(tx, ty, tw, th)) frame.setPixels(pixelBuf, 0, tw, tx, ty, tw, th)
             }
             subencoding == 1 -> {
-                // Solid tile: one CPIXEL fills the whole tile.
                 val color = readCpixel(pf)
                 if (pixelBuf.size < numPixels) pixelBuf = IntArray(numPixels)
                 for (i in 0 until numPixels) pixelBuf[i] = color
-                frame.setPixels(pixelBuf, 0, tw, tx, ty, tw, th)
+                if (rectWithinFrame(tx, ty, tw, th)) frame.setPixels(pixelBuf, 0, tw, tx, ty, tw, th)
             }
             subencoding in 2..16 -> {
-                // Packed palette tile.
                 val paletteSize = subencoding
                 val palette = IntArray(paletteSize) { readCpixel(pf) }
                 val bitsPerIndex = when {
@@ -333,10 +394,9 @@ class Framebuffer(private val session: VncSession) {
                 }
                 if (pixelBuf.size < numPixels) pixelBuf = IntArray(numPixels)
                 unpackPaletteIndices(palette, bitsPerIndex, tw, th, pixelBuf)
-                frame.setPixels(pixelBuf, 0, tw, tx, ty, tw, th)
+                if (rectWithinFrame(tx, ty, tw, th)) frame.setPixels(pixelBuf, 0, tw, tx, ty, tw, th)
             }
             subencoding == 128 -> {
-                // Plain RLE: runs of <CPIXEL, length>.
                 if (pixelBuf.size < numPixels) pixelBuf = IntArray(numPixels)
                 var filled = 0
                 while (filled < numPixels) {
@@ -346,11 +406,9 @@ class Framebuffer(private val session: VncSession) {
                     for (i in filled until end) pixelBuf[i] = color
                     filled = end
                 }
-                frame.setPixels(pixelBuf, 0, tw, tx, ty, tw, th)
+                if (rectWithinFrame(tx, ty, tw, th)) frame.setPixels(pixelBuf, 0, tw, tx, ty, tw, th)
             }
             subencoding in 130..255 -> {
-                // Palette RLE: palette first, then runs of <index[, length]>.
-                // Palette size = subencoding - 128 (so range 2..127).
                 val paletteSize = subencoding - 128
                 val palette = IntArray(paletteSize) { readCpixel(pf) }
                 if (pixelBuf.size < numPixels) pixelBuf = IntArray(numPixels)
@@ -366,27 +424,23 @@ class Framebuffer(private val session: VncSession) {
                     for (i in filled until end) pixelBuf[i] = color
                     filled = end
                 }
-                frame.setPixels(pixelBuf, 0, tw, tx, ty, tw, th)
+                if (rectWithinFrame(tx, ty, tw, th)) frame.setPixels(pixelBuf, 0, tw, tx, ty, tw, th)
             }
             else -> throw VncException("Unsupported ZRLE subencoding: $subencoding")
         }
     }
 
-    /** Read a ZRLE run-length: byte chunks until one is <255, sum(all bytes)+1. */
     private fun readRunLength(): Int {
-        var length = 1
+        var length = 1L
         while (true) {
             val b = zrleReader.read()
             if (b < 0) throw IOException("ZRLE underflow reading run length")
             length += b
-            if (b < 255) return length
+            if (length > Int.MAX_VALUE) throw VncException("ZRLE run length overflow")
+            if (b < 255) return length.toInt()
         }
     }
 
-    /**
-     * Unpack packed palette indices. Each row is padded to a byte boundary.
-     * bitsPerIndex is 1, 2, or 4; highest-order bits come first within a byte.
-     */
     private fun unpackPaletteIndices(
         palette: IntArray, bitsPerIndex: Int, tw: Int, th: Int, dst: IntArray,
     ) {
@@ -407,17 +461,12 @@ class Framebuffer(private val session: VncSession) {
         }
     }
 
-    /** Read one CPIXEL from the ZRLE stream and return an ARGB_8888 int. */
     private fun readCpixel(pf: PixelFormat): Int {
         if (isCpixelCompact(pf)) {
             val b0 = zrleReader.read()
             val b1 = zrleReader.read()
             val b2 = zrleReader.read()
             if ((b0 or b1 or b2) < 0) throw IOException("ZRLE underflow reading CPIXEL")
-            // CPIXEL omits the byte that the server's PIXEL shifts never touch.
-            // For LE bpp=32 shifts R16/G8/B0, the bytes are [B,G,R]; for BE it
-            // would be [R,G,B]. We reconstruct the 32-bit value per pf byte
-            // order and then use the pf's own shifts to pick out channels.
             val value = if (pf.bigEndian) {
                 ((b0.toLong() and 0xFF) shl 16) or
                     ((b1.toLong() and 0xFF) shl 8) or
@@ -444,12 +493,6 @@ class Framebuffer(private val session: VncSession) {
 
     // ---- Cursor pseudo-encoding ----
 
-    /**
-     * Decode the Cursor pseudo-encoding (RFC 6143 §7.8.1): rect.width×rect.height
-     * pixels followed by a 1-bit bitmask (rows padded to a byte boundary, MSB
-     * first). Mask bits select which pixels are opaque; zero pixels become
-     * transparent. rect.x/rect.y carry the hotspot, not a framebuffer position.
-     */
     private fun renderCursor(input: InputStream, rect: Rectangle) {
         val w = rect.width
         val h = rect.height
@@ -461,21 +504,28 @@ class Framebuffer(private val session: VncSession) {
             listener?.invoke(null, 0, 0)
             return
         }
+        if (w < 0 || h < 0 || w > MAX_CURSOR_DIMENSION || h > MAX_CURSOR_DIMENSION) {
+            throw VncException("Invalid cursor dimensions: ${w}x$h")
+        }
 
-        val pf = session.pixelFormat!!
-        val pixelBytes = pf.bytesPerPixel * w * h
-        val maskBytes = ((w + 7) / 8) * h
+        val pf = requirePixelFormat()
+        val pixelCount = w.toLong() * h.toLong()
+        val pixelBytesLong = pf.bytesPerPixel.toLong() * pixelCount
+        val stride = (w + 7) / 8
+        val maskBytesLong = stride.toLong() * h.toLong()
+        if (pixelBytesLong > MAX_COMPRESSED_BYTES || maskBytesLong > MAX_COMPRESSED_BYTES) {
+            throw VncException("Cursor payload too large: ${w}x$h")
+        }
+        val pixelData = ByteArray(pixelBytesLong.toInt())
+        val maskData = ByteArray(maskBytesLong.toInt())
         val d = DataInputStream(input)
-        val pixelData = ByteArray(pixelBytes)
         d.readFully(pixelData)
-        val maskData = ByteArray(maskBytes)
         d.readFully(maskData)
 
-        if (listener == null) return  // Decoded but no consumer — drop silently.
+        if (listener == null) return
 
-        val pixelStream = java.io.ByteArrayInputStream(pixelData)
-        val argb = IntArray(w * h)
-        val stride = (w + 7) / 8
+        val pixelStream = ByteArrayInputStream(pixelData)
+        val argb = IntArray(pixelCount.toInt())
         for (row in 0 until h) {
             for (col in 0 until w) {
                 val color = decodePixelColor(pixelStream, pf)
@@ -495,11 +545,15 @@ class Framebuffer(private val session: VncSession) {
         var value = 0L
         if (pf.bigEndian) {
             for (i in 0 until bytesToRead) {
-                value = (value shl 8) or (input.read().toLong() and 0xFF)
+                val byte = input.read()
+                if (byte < 0) throw IOException("Unexpected end of stream")
+                value = (value shl 8) or (byte.toLong() and 0xFF)
             }
         } else {
             for (i in 0 until bytesToRead) {
-                value = value or ((input.read().toLong() and 0xFF) shl (i * 8))
+                val byte = input.read()
+                if (byte < 0) throw IOException("Unexpected end of stream")
+                value = value or ((byte.toLong() and 0xFF) shl (i * 8))
             }
         }
 
@@ -514,9 +568,9 @@ class Framebuffer(private val session: VncSession) {
         } else {
             val entry = colorMap[value]
             if (entry != null) {
-                r = (entry.red.toDouble() / 257).toInt()
-                g = (entry.green.toDouble() / 257).toInt()
-                b = (entry.blue.toDouble() / 257).toInt()
+                r = (entry.red.toDouble() / 257).toInt().coerceIn(0, 255)
+                g = (entry.green.toDouble() / 257).toInt().coerceIn(0, 255)
+                b = (entry.blue.toDouble() / 257).toInt().coerceIn(0, 255)
             } else {
                 r = 0; g = 0; b = 0
             }
@@ -526,7 +580,8 @@ class Framebuffer(private val session: VncSession) {
     }
 
     private fun stretch(value: Int, max: Int): Int {
-        return if (max == 255) value else (value * (255.0 / max)).toInt()
+        if (max <= 0) return 0
+        return if (max == 255) value else (value * (255.0 / max)).toInt().coerceIn(0, 255)
     }
 
     private fun readFully(input: InputStream, buf: ByteArray, len: Int) {
@@ -538,11 +593,13 @@ class Framebuffer(private val session: VncSession) {
         }
     }
 
+    override fun close() {
+        try { zlibInflater.end() } catch (_: Exception) {}
+        try { zrleInflater.end() } catch (_: Exception) {}
+    }
+
     /**
-     * InputStream adapter over a session-scoped Inflater. Each ZLIB/ZRLE rect
-     * feeds its compressed bytes via [addCompressed]; the consumer reads
-     * decompressed bytes on demand. The inflater state persists across rects
-     * (mandatory for ZRLE; also correct for ZLIB per RFC 6143 §7.7.5).
+     * InputStream adapter over a session-scoped Inflater.
      */
     private class InflaterReader(private val inflater: Inflater) : InputStream() {
         private val buf = ByteArray(8192)

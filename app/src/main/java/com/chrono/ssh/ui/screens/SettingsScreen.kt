@@ -199,12 +199,27 @@ fun SettingsScreen(
     val hostQrImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         runCatching {
-            val bitmap = context.contentResolver.openInputStream(uri)?.use(BitmapFactory::decodeStream)
-                ?: error("Could not decode QR image.")
-            val pixels = IntArray(bitmap.width * bitmap.height)
-            bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-            HostShareQrCodec.decodePixels(bitmap.width, bitmap.height, pixels)
-                ?: error("No ChronoSSH QR code found.")
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, bounds)
+            } ?: error("Could not open QR image.")
+            var sampleSize = 1
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+            while (maxDim / sampleSize > 1024) {
+                sampleSize *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val bitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, opts)
+            } ?: error("Could not decode QR image.")
+            try {
+                val pixels = IntArray(bitmap.width * bitmap.height)
+                bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                HostShareQrCodec.decodePixels(bitmap.width, bitmap.height, pixels)
+                    ?: error("No ChronoSSH QR code found.")
+            } finally {
+                bitmap.recycle()
+            }
         }.onSuccess { payload ->
             backupStatus = onImportHostShareLink(payload)
         }.onFailure {

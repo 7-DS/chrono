@@ -25,8 +25,10 @@ class TerminalSessionForegroundService : Service() {
             registeredTerminalSessionCount = TerminalSessionRegistry.activeCount()
         )
         ensureChannel()
-        startForeground(NotificationId, notification(connectionCount.coerceAtLeast(1)))
-        if (connectionCount <= 0) {
+        val started = runCatching {
+            startForeground(NotificationId, notification(connectionCount.coerceAtLeast(1)))
+        }.isSuccess
+        if (!started || connectionCount <= 0) {
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -37,7 +39,10 @@ class TerminalSessionForegroundService : Service() {
         val connectionCount = TerminalSessionRegistry.activeCount()
         if (connectionCount > 0) {
             ensureChannel()
-            startForeground(NotificationId, notification(connectionCount))
+            val started = runCatching {
+                startForeground(NotificationId, notification(connectionCount))
+            }.isSuccess
+            if (!started) stopSelf()
         } else {
             stopSelf()
         }

@@ -297,6 +297,7 @@ private fun SftpHostConnectionCard(
         Column(Modifier.weight(1f)) {
             Text(sftpConnectionTitle(server.name), color = DeckColors.PrimaryText, fontSize = 17.sp, lineHeight = 20.sp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
+        Spacer(Modifier.width(8.dp))
         Box(
             modifier = Modifier
                 .clip(RoundedCornerShape(11.dp))
@@ -364,6 +365,7 @@ private fun TunnelConnectionCard(
                 Text(it, color = DeckColors.Red, fontSize = 12.sp, lineHeight = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
+        Spacer(Modifier.width(8.dp))
         Text(tunnel.statusLabel, color = statusColor, fontSize = 12.sp, lineHeight = 13.sp, fontWeight = FontWeight.Black, maxLines = 1)
         Spacer(Modifier.width(8.dp))
         ConnectionStateDot(statusColor)
@@ -422,6 +424,7 @@ private fun ConnectionCard(
         Column(Modifier.weight(1f)) {
             Text(server.name, color = DeckColors.PrimaryText, fontSize = 18.sp, lineHeight = 21.sp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
+        Spacer(Modifier.width(8.dp))
         Text(
             statusLabel,
             color = statusColor,

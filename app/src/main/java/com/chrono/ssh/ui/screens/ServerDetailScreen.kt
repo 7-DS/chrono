@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -143,6 +144,7 @@ fun ServerDetailScreen(
     Column(
         modifier = Modifier
             .statusBarsPadding()
+            .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 22.dp, vertical = 14.dp)
     ) {
@@ -150,7 +152,9 @@ fun ServerDetailScreen(
             CircleIconButton("<", "Back", modifier = Modifier.size(64.dp), onClick = onBack)
             Text(
                 server.name,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 12.dp),
                 color = DeckColors.PrimaryText,
                 fontSize = 28.sp,
                 fontWeight = FontWeight.Black,
@@ -369,6 +373,7 @@ fun ServerActivityScreen(
     Column(
         modifier = Modifier
             .statusBarsPadding()
+            .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 22.dp, vertical = 14.dp)
     ) {
@@ -376,7 +381,9 @@ fun ServerActivityScreen(
             CircleIconButton("<", "Back", modifier = Modifier.size(64.dp), onClick = onBack)
             Text(
                 "Activity",
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 12.dp),
                 color = DeckColors.PrimaryText,
                 fontSize = 28.sp,
                 fontWeight = FontWeight.Black,
@@ -483,6 +490,7 @@ private fun DetailToolScreen(
     Column(
         modifier = Modifier
             .statusBarsPadding()
+            .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 22.dp, vertical = 14.dp)
     ) {
@@ -490,7 +498,9 @@ private fun DetailToolScreen(
             CircleIconButton("<", "Back", modifier = Modifier.size(64.dp), onClick = onBack)
             Text(
                 tool.title,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 12.dp),
                 color = DeckColors.PrimaryText,
                 fontSize = 28.sp,
                 fontWeight = FontWeight.Black,
@@ -726,7 +736,7 @@ private fun DetailActionTiles(
     onPortForward: () -> Unit
 ) {
     DeckCard(modifier = Modifier.fillMaxWidth(), radius = 22.dp, padding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
             DetailActionTile(DetailTileIcon.Terminal, "Terminal", DeckColors.Orange, Modifier.weight(1f), onTerminal)
             DetailActionTile(DetailTileIcon.Sftp, "SFTP", DeckColors.Cyan, Modifier.weight(1f), onSftp)
             DetailActionTile(DetailTileIcon.Process, "Process", DeckColors.Yellow, Modifier.weight(1f), onProcesses)
@@ -760,7 +770,7 @@ private fun DetailActionTile(
             .background(DeckColors.SurfaceMuted)
             .semantics { contentDescription = detailActionDescription(label) }
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = 6.dp, vertical = 8.dp),
+            .padding(horizontal = 2.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         DetailActionGlyph(icon, color, Modifier.size(18.dp))
@@ -1898,6 +1908,7 @@ private fun ContainerOutputPage(
     Column(
         modifier = Modifier
             .statusBarsPadding()
+            .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 22.dp, vertical = 14.dp)
     ) {

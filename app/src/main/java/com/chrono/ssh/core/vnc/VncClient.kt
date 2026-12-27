@@ -1,6 +1,5 @@
 package com.chrono.ssh.core.vnc
 
-import android.graphics.Bitmap
 import android.util.Log
 import com.chrono.ssh.core.vnc.io.CountingInputStream
 import com.chrono.ssh.core.vnc.io.ThroughputTracker
@@ -9,11 +8,17 @@ import com.chrono.ssh.core.vnc.protocol.Initializer
 import com.chrono.ssh.core.vnc.rendering.Framebuffer
 import java.io.BufferedInputStream
 import java.io.Closeable
-import java.io.InputStream
-import java.io.OutputStream
+import java.io.EOFException
+import java.io.PushbackInputStream
+import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "VncClient"
+private const val CONNECT_TIMEOUT_MS = 15_000
+private const val HANDSHAKE_SO_TIMEOUT_MS = 15_000
+private const val UPDATE_WAIT_TIMEOUT_MS = 2_000L
+private const val IDLE_BACKOFF_MS = 50L
 
 /**
  * VNC client that connects to a VNC server and delivers framebuffer updates
@@ -22,9 +27,19 @@ private const val TAG = "VncClient"
  */
 class VncClient(private val config: VncConfig) : Closeable {
 
+    @Volatile
     private var session: VncSession? = null
+
+    @Volatile
+    private var framebuffer: Framebuffer? = null
+
+    @Volatile
     private var serverEventLoop: Thread? = null
+
+    @Volatile
     private var clientEventLoop: Thread? = null
+
+    private val stopping = AtomicBoolean(false)
     private val targetFps = VncRuntimeConfigPolicy.normalizeFps(config.targetFps)
 
     @Volatile
@@ -36,43 +51,67 @@ class VncClient(private val config: VncConfig) : Closeable {
 
     fun start(host: String, port: Int) {
         VncRuntimeConfigPolicy.validatePort(port)
-        start(Socket(host, port), host)
+        val socket = Socket()
+        try {
+            socket.tcpNoDelay = true
+            socket.keepAlive = true
+            socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+        } catch (e: Exception) {
+            try { socket.close() } catch (_: Exception) {}
+            throw e
+        }
+        start(socket, host)
     }
 
     /** Start with an existing socket. [host] is used for TLS SNI / certificate checks. */
     fun start(socket: Socket, host: String = socket.inetAddress?.hostAddress ?: "localhost") {
         if (running) throw IllegalStateException("VNC client is already running")
+        stopping.set(false)
         running = true
 
+        var sess: VncSession? = null
         try {
+            runCatching {
+                socket.tcpNoDelay = true
+                socket.keepAlive = true
+                socket.soTimeout = HANDSHAKE_SO_TIMEOUT_MS
+            }
             val input = BufferedInputStream(socket.getInputStream())
             val output = socket.getOutputStream()
-            val sess = VncSession(config, input, output)
+            sess = VncSession(config, input, output, socket)
+            session = sess
+            sess.onWriteError = { error ->
+                if (running) handleError(error)
+            }
 
             Log.d(TAG, "Handshaking...")
             Handshaker.handshake(sess, socket, host)
             Log.d(TAG, "Initialising...")
             Initializer.initialise(sess)
+            // Clear handshake read timeout so idle desktops do not disconnect prematurely.
+            runCatching { (sess.socket ?: socket).soTimeout = 0 }
             Log.d(TAG, "Connected: ${sess.serverInit?.name} ${sess.serverInit?.framebufferWidth}x${sess.serverInit?.framebufferHeight}")
 
             // Wrap the (now-final) input stream with a byte counter for the
-            // bandwidth-suggestion feature (#107). On VeNCrypt-TLS sessions
-            // the stream we wrap is the SSLSocket's stream — i.e. counted
-            // bytes are the post-decryption payload, not raw on-the-wire
-            // bytes. The TLS overhead is small and bandwidth-decisions
-            // care about magnitude, so this is fine.
+            // bandwidth-suggestion feature (#107).
             val counter = CountingInputStream(sess.inputStream)
             sess.inputStream = counter
             sess.bandwidthCounter = counter
 
-            session = sess
-            val framebuffer = Framebuffer(sess)
+            val fb = Framebuffer(sess)
+            framebuffer = fb
 
-            startServerEventLoop(sess, framebuffer)
+            startServerEventLoop(sess, fb)
             startClientEventLoop(sess)
         } catch (e: Exception) {
             Log.e(TAG, "Connection failed during setup", e)
-            handleError(e)
+            running = false
+            try { (sess?.socket ?: socket).close() } catch (_: Exception) {}
+            sess?.kill()
+            session = null
+            framebuffer?.close()
+            framebuffer = null
+            throw e
         }
     }
 
@@ -104,48 +143,24 @@ class VncClient(private val config: VncConfig) : Closeable {
     }
 
     /**
-     * Type a string of printable characters using explicit shift-pair
-     * encoding: every shifted character (uppercase letter, `!@#$%^&*` …)
-     * is sent as `Shift-down → base key down/up → Shift-up`. We never
-     * hand the server a "shifted-form" keysym like `0x41` ('A') or
-     * `0x3a` (':') and let it figure out the modifier — many VNC
-     * servers (notably QEMU's built-in one) misinterpret those and
-     * produce mojibake like "iWr HTTP!8765/ENABLE…" for "iwr http:8765/
-     * enable…". Driving the shift modifier ourselves matches what
-     * RealVNC and TigerVNC do for the same compatibility reason.
-     *
-     * All chars go through a single call (single thread of execution)
-     * so on-wire ordering is guaranteed. A 5 ms inter-char gap is
-     * conservative pacing for servers that inject at the scancode
-     * level and drop bursts above ~1 kHz. Assumes a US keyboard layout
-     * for the shift map; non-US layouts will need a per-layout table.
+     * Type a string of printable characters using explicit shift-pair encoding.
+     * Call from a background thread (sleeps between keystrokes for server pacing).
      */
     fun typeText(text: String) {
-        // Send the literal X11 keysym for each character (e.g. 0x41 for
-        // 'A', 0x3a for ':') and explicitly wrap shifted chars with
-        // Shift_L down/up events. QEMU's keymap requires both:
-        //   - the keysym must be the shifted form, because the keymap
-        //     entry is `colon 0x27 shift` / `A 0x1e shift` (no entries
-        //     for "send the base keysym and we'll auto-shift")
-        //   - the shift modifier must be held, because without it QEMU
-        //     falls through to the unshifted entry on the same scancode
-        //     (so ':' would render as ';')
-        //
-        // Pacing: 10 ms after shift-down so the modifier registers
-        // before the key, 5 ms key down→up, 15 ms char→char. Bursts
-        // faster than this drop chars against QEMU's VNC.
         for (ch in text) {
+            if (!running) return
+            val sess = session ?: return
             val (keySym, needsShift) = charToKeyEvent(ch)
             if (needsShift) {
-                session?.sendKeyEvent(SHIFT_L, true)
+                sess.sendKeyEvent(SHIFT_L, true)
                 if (sleep(10)) return
             }
-            session?.sendKeyEvent(keySym, true)
+            sess.sendKeyEvent(keySym, true)
             if (sleep(5)) return
-            session?.sendKeyEvent(keySym, false)
+            sess.sendKeyEvent(keySym, false)
             if (needsShift) {
                 if (sleep(5)) return
-                session?.sendKeyEvent(SHIFT_L, false)
+                sess.sendKeyEvent(SHIFT_L, false)
             }
             if (sleep(15)) return
         }
@@ -161,28 +176,17 @@ class VncClient(private val config: VncConfig) : Closeable {
         session?.sendClientCutText(text)
     }
 
-    /**
-     * Map a printable character to (literal X11 keysym, needsShift).
-     * The keysym is *always* the literal X11 keysym for the printed
-     * character (e.g. 0x41 for 'A', 0x3a for ':'); needsShift tells us
-     * whether to wrap with Shift_L events. QEMU's keymap relies on both
-     * being correct — see [typeText].
-     */
     private fun charToKeyEvent(ch: Char): Pair<Int, Boolean> = when (ch) {
         '\n', '\r' -> RETURN to false
-        '\t'       -> TAB to false
-        '\b'       -> BACKSPACE to false
-        ' '        -> 0x20 to false
+        '\t' -> TAB to false
+        '\b' -> BACKSPACE to false
+        ' ' -> 0x20 to false
         in 'a'..'z' -> ch.code to false
         in 'A'..'Z' -> ch.code to true
         in '0'..'9' -> ch.code to false
-        // Unshifted US-layout symbols
         '-', '=', '[', ']', '\\', ';', '\'', ',', '.', '/', '`' -> ch.code to false
-        // Shifted US-layout symbols
         '!', '@', '#', '$', '%', '^', '&', '*', '(', ')',
         '_', '+', '{', '}', '|', ':', '"', '<', '>', '?', '~' -> ch.code to true
-        // Latin-1 / Unicode pass-through, no shift. Won't render
-        // correctly on non-US server keymaps; needs per-layout work.
         else -> ch.code to false
     }
 
@@ -198,36 +202,57 @@ class VncClient(private val config: VncConfig) : Closeable {
     }
 
     fun stop() {
+        if (!stopping.compareAndSet(false, true)) return
         running = false
-        serverEventLoop?.join(1000)
-        clientEventLoop?.let {
-            it.interrupt()
-            it.join(1000)
-        }
-        session?.kill()
+        val currentSession = session
         session = null
+        val currentFb = framebuffer
+        framebuffer = null
+        val serverThread = serverEventLoop
+        serverEventLoop = null
+        val clientThread = clientEventLoop
+        clientEventLoop = null
+
+        // Close the socket FIRST so serverEventLoop unblocks immediately instead of waiting for join timeout.
+        currentSession?.kill()
+        clientThread?.interrupt()
+        serverThread?.interrupt()
+
+        val self = Thread.currentThread()
+        if (serverThread != null && serverThread !== self) {
+            try { serverThread.join(1000) } catch (_: InterruptedException) {}
+        }
+        if (clientThread != null && clientThread !== self) {
+            try { clientThread.join(1000) } catch (_: InterruptedException) {}
+        }
+        currentFb?.close()
     }
 
     private fun startServerEventLoop(sess: VncSession, framebuffer: Framebuffer) {
         serverEventLoop = Thread({
-            val input = java.io.PushbackInputStream(sess.inputStream)
+            // Keep a single PushbackInputStream for the entire loop so Framebuffer reads the same stream.
+            val input = PushbackInputStream(sess.inputStream, 1)
             try {
                 while (running) {
                     val messageType = input.read()
-                    if (messageType == -1) break
+                    if (messageType == -1) {
+                        if (running) {
+                            handleError(EOFException("VNC server closed the connection"))
+                        }
+                        break
+                    }
                     input.unread(messageType)
 
                     when (messageType) {
                         0x00 -> {
                             val update = com.chrono.ssh.core.vnc.protocol.FramebufferUpdate.decode(input)
-                            framebuffer.processUpdate(update)
+                            framebuffer.processUpdate(update, input)
                         }
                         0x01 -> {
                             val colorMap = com.chrono.ssh.core.vnc.protocol.SetColorMapEntries.decode(input)
                             framebuffer.updateColorMap(colorMap)
                         }
                         0x02 -> {
-                            // Bell
                             input.read() // consume the type byte
                             config.onBell?.invoke()
                         }
@@ -239,6 +264,9 @@ class VncClient(private val config: VncConfig) : Closeable {
                         }
                         else -> {
                             Log.w(TAG, "Unknown VNC message type: $messageType")
+                            if (running) {
+                                handleError(IllegalStateException("Unknown VNC message type: $messageType"))
+                            }
                             break
                         }
                     }
@@ -246,7 +274,11 @@ class VncClient(private val config: VncConfig) : Closeable {
             } catch (e: Exception) {
                 if (running) handleError(e)
             } finally {
+                val wasRunning = running
                 running = false
+                if (wasRunning) {
+                    config.onDisconnected?.invoke()
+                }
             }
         }, "vnc-server-events").also { it.isDaemon = true; it.start() }
     }
@@ -254,35 +286,28 @@ class VncClient(private val config: VncConfig) : Closeable {
     private fun startClientEventLoop(sess: VncSession) {
         clientEventLoop = Thread({
             try {
-                var receivedPixels = false
-                var lastPixelTime = System.currentTimeMillis()
-                // Bandwidth-suggestion state (#107). Sample bytes-received
-                // every loop iteration into the tracker. Once we've measured
-                // for at least 10s and throughput is sustained below the
-                // suggest-downshift threshold, fire one suggestion. The
-                // ViewModel debounces and the UI shows a banner.
+                var receivedInitialPixels = false
                 val tracker = ThroughputTracker(windowMs = 10_000L)
                 val sessionStartMs = System.currentTimeMillis()
                 var bandwidthSuggestionFired = false
                 while (running) {
-                    if (paused) {
+                    if (paused || sess.framebufferWidth <= 0 || sess.framebufferHeight <= 0) {
                         Thread.sleep(200)
                         continue
                     }
                     val interval = 1000L / targetFps
                     val now = System.currentTimeMillis()
 
-                    // If we haven't received pixel data in 2s, force a full refresh
-                    val forceFullRefresh = receivedPixels && (now - lastPixelTime > 2000)
-                    val incremental = receivedPixels && !forceFullRefresh
+                    // Request a full framebuffer only on initial connect or after a DESKTOP_SIZE resize.
+                    val forceFullRefresh = sess.needsFullRefresh
+                    if (forceFullRefresh) sess.needsFullRefresh = false
+                    val incremental = receivedInitialPixels && !forceFullRefresh
 
                     sess.requestFramebufferUpdate(incremental = incremental)
 
-                    // Use timeout so we don't block forever on incremental requests
-                    val got = sess.waitForFramebufferUpdate(2000)
+                    val got = sess.waitForFramebufferUpdate(UPDATE_WAIT_TIMEOUT_MS)
                     if (got && sess.lastUpdateHadRectangles) {
-                        receivedPixels = true
-                        lastPixelTime = System.currentTimeMillis()
+                        receivedInitialPixels = true
                     }
 
                     // Bandwidth check.
@@ -294,7 +319,6 @@ class VncClient(private val config: VncConfig) : Closeable {
                             config.colorDepth == ColorDepth.BPP_24_TRUE
                         ) {
                             val bps = tracker.throughputBytesPerSec() ?: 0.0
-                            // <1 Mbps = 125_000 bytes/sec.
                             if (bps in 1.0..125_000.0) {
                                 bandwidthSuggestionFired = true
                                 config.onBandwidthSuggestion?.invoke(ColorDepth.BPP_8_INDEXED)
@@ -302,10 +326,12 @@ class VncClient(private val config: VncConfig) : Closeable {
                         }
                     }
 
-                    // Pace the next request: wait up to `interval` ms, but wake
-                    // immediately if the UI sent input so the next refresh goes
-                    // out on the RTT instead of on the scheduled tick.
-                    if (got) sess.waitForInput(interval)
+                    if (!running) break
+                    if (got) {
+                        sess.waitForInput(interval)
+                    } else {
+                        sess.waitForInput(IDLE_BACKOFF_MS)
+                    }
                 }
             } catch (_: InterruptedException) {
             } catch (e: Exception) {
@@ -317,6 +343,7 @@ class VncClient(private val config: VncConfig) : Closeable {
     }
 
     private fun handleError(e: Exception) {
+        if (stopping.get()) return
         Log.e(TAG, "VNC error", e)
         config.onError?.invoke(e)
         stop()

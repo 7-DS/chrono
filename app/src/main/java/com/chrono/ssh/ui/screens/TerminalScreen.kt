@@ -1770,8 +1770,19 @@ private fun TerminalSessionLogo(server: ServerProfile, modifier: Modifier = Modi
     val customLogo = remember(server.customLogoUri) {
         server.customLogoUri?.let { uriText ->
             runCatching {
-                context.contentResolver.openInputStream(Uri.parse(uriText))?.use { stream ->
-                    BitmapFactory.decodeStream(stream)?.asImageBitmap()
+                val uri = Uri.parse(uriText)
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, bounds)
+                }
+                var sampleSize = 1
+                val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+                while (maxDim / sampleSize > 192) {
+                    sampleSize *= 2
+                }
+                val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, opts)?.asImageBitmap()
                 }
             }.getOrNull()
         }

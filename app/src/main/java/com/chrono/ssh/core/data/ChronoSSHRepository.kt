@@ -2023,6 +2023,10 @@ class ChronoSSHRepository(private val context: Context) {
     }
 
     fun appendEvent(serverId: String, level: ConnectionEventLevel, message: String) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { appendEvent(serverId, level, message) }
+            return
+        }
         val now = System.currentTimeMillis()
         if (shouldSuppressNoisyEvent(serverId, message, now)) return
         val event = ConnectionEvent(

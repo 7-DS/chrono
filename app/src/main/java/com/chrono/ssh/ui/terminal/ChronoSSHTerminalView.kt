@@ -1044,7 +1044,7 @@ class ChronoSSHTerminalView(context: Context) : View(context) {
         resetInputState()
         inputArmed = false
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-        imm?.hideSoftInputFromWindow(windowToken, 0)
+        windowToken?.let { token -> runCatching { imm?.hideSoftInputFromWindow(token, 0) } }
         clearFocus()
     }
 
@@ -1052,7 +1052,7 @@ class ChronoSSHTerminalView(context: Context) : View(context) {
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
         post {
             if (!isAttachedToWindow) return@post
-            imm.restartInput(this)
+            runCatching { imm.restartInput(this) }
             if (showKeyboard) requestSoftInput(imm, attempt = 0)
         }
     }
@@ -1080,20 +1080,21 @@ class ChronoSSHTerminalView(context: Context) : View(context) {
             androidx.core.view.ViewCompat.getWindowInsetsController(this)
                 ?.show(androidx.core.view.WindowInsetsCompat.Type.ime())
         }
-        val receiver = object : android.os.ResultReceiver(handler) {
+        val callbackHandler = handler ?: android.os.Handler(android.os.Looper.getMainLooper())
+        val receiver = object : android.os.ResultReceiver(callbackHandler) {
             override fun onReceiveResult(resultCode: Int, resultData: android.os.Bundle?) {
                 val shown = resultCode == InputMethodManager.RESULT_SHOWN ||
                     resultCode == InputMethodManager.RESULT_UNCHANGED_SHOWN
                 if (!shown && attempt < SOFT_INPUT_MAX_RETRIES) {
                     postDelayed({
-                        if (keyboardRequested) requestSoftInput(imm, attempt + 1)
+                        if (isAttachedToWindow && keyboardRequested) requestSoftInput(imm, attempt + 1)
                     }, SOFT_INPUT_RETRY_DELAY_MS)
                 }
             }
         }
         // Explicit show (no SHOW_IMPLICIT): explicit shows are honoured even when the
         // system would suppress an implicit one, which is the actual "hidden for good" fix.
-        imm.showSoftInput(this, 0, receiver)
+        runCatching { imm.showSoftInput(this, 0, receiver) }
     }
 
     private fun rearmInputAfterPaste(showKeyboard: Boolean) {

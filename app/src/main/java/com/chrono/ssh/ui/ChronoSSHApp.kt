@@ -589,7 +589,7 @@ fun ChronoSSHApp(
             notificationPermissionAllowed = true
             return
         }
-        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        runCatching { notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
     }
     LaunchedEffect(context, activeConnectionCount) {
         refreshRuntimePermissionState()
@@ -639,7 +639,9 @@ fun ChronoSSHApp(
     }
     fun requestBackgroundUsage() {
         runCatching { backgroundUsageLauncher.launch(backgroundUsageSettingsIntent(context)) }
-            .onFailure { backgroundUsageLauncher.launch(fallbackBackgroundUsageSettingsIntent()) }
+            .onFailure {
+                runCatching { backgroundUsageLauncher.launch(fallbackBackgroundUsageSettingsIntent()) }
+            }
     }
 
     fun persistSettings(settings: AppSettings) {

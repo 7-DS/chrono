@@ -16,6 +16,8 @@ object CrashLogStore {
     private const val MAX_CLASS_CHARS = 200
     private const val MAX_MESSAGE_CHARS = 500
 
+    private val fileLock = Any()
+
     fun install(context: Context) {
         val appContext = context.applicationContext
         val previous = Thread.getDefaultUncaughtExceptionHandler()
@@ -32,15 +34,23 @@ object CrashLogStore {
             message = cleanField(throwable.message.orEmpty(), MAX_MESSAGE_CHARS),
             stackTrace = cleanField(throwable.stackTraceText(), MAX_STACK_CHARS)
         )
-        val next = (load(context) + entry).takeLast(MAX_LOGS)
-        file(context).writeText(next.joinToString("\n", transform = CrashLogCodec::encode))
+        synchronized(fileLock) {
+            val next = (loadLocked(context) + entry).takeLast(MAX_LOGS)
+            runCatching {
+                file(context).writeText(next.joinToString("\n", transform = CrashLogCodec::encode))
+            }
+        }
     }
 
     fun appendMessage(context: Context, message: String) {
         append(context, IllegalStateException(message), Thread.currentThread().name)
     }
 
-    fun load(context: Context): List<CrashLogEntry> {
+    fun load(context: Context): List<CrashLogEntry> = synchronized(fileLock) {
+        loadLocked(context)
+    }
+
+    private fun loadLocked(context: Context): List<CrashLogEntry> {
         val file = file(context)
         if (!file.exists()) return emptyList()
         return runCatching {
@@ -51,7 +61,9 @@ object CrashLogStore {
     }
 
     fun clear(context: Context) {
-        runCatching { file(context).delete() }
+        synchronized(fileLock) {
+            runCatching { file(context).delete() }
+        }
     }
 
     private fun file(context: Context): File = File(context.filesDir, FILE_NAME)
