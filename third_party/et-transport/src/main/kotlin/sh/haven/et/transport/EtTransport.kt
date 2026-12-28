@@ -49,8 +49,7 @@ class EtTransport(
     private val logger: EtLogger = NoOpEtLogger,
 ) : Closeable {
 
-    @Volatile
-    private var closed = false
+    private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
     private val started = java.util.concurrent.atomic.AtomicBoolean(false)
 
     @Volatile private var socket: Socket? = null
@@ -67,7 +66,7 @@ class EtTransport(
      * Connects TCP, performs handshake, then enters read loop.
      */
     fun start(scope: CoroutineScope) {
-        if (closed || !started.compareAndSet(false, true)) return
+        if (closed.get() || !started.compareAndSet(false, true)) return
         logger.d(TAG, "Starting ET transport: $serverHost:$port")
 
         readJob = scope.launch(Dispatchers.IO) {
@@ -78,7 +77,7 @@ class EtTransport(
                 s.connect(InetSocketAddress(serverHost, port), 10_000)
                 s.tcpNoDelay = true
                 s.soTimeout = 10_000  // Timeout for all handshake reads
-                if (closed) {
+                if (closed.get()) {
                     runCatching { s.close() }
                     return@launch
                 }
@@ -109,8 +108,14 @@ class EtTransport(
 
                 // Phase 2: Set up encryption
                 val keyBytes = passkey.toByteArray(Charsets.US_ASCII)
-                val w = EtCrypto(keyBytes, EtCrypto.CLIENT_SERVER_NONCE_MSB)
-                val r = EtCrypto(keyBytes, EtCrypto.SERVER_CLIENT_NONCE_MSB)
+                val w: EtCrypto
+                val r: EtCrypto
+                try {
+                    w = EtCrypto(keyBytes, EtCrypto.CLIENT_SERVER_NONCE_MSB)
+                    r = EtCrypto(keyBytes, EtCrypto.SERVER_CLIENT_NONCE_MSB)
+                } finally {
+                    keyBytes.fill(0)
+                }
                 writer = w
                 reader = r
 
@@ -137,7 +142,7 @@ class EtTransport(
                 s.soTimeout = 0
 
                 // Phase 4: Steady-state read loop
-                while (!closed) {
+                while (!closed.get()) {
                     val (pktEncrypted, header, payload) = EtProtocol.readDataPacket(input)
                     if (!pktEncrypted) {
                         throw Exception("ET server sent unencrypted data packet (header=${header.toInt() and 0xFF})")
@@ -147,7 +152,7 @@ class EtTransport(
                     when (header) {
                         EtProtocol.HEADER_TERMINAL_BUFFER -> {
                             val termData = EtProtocol.decodeTerminalBuffer(decrypted)
-                            if (termData.isNotEmpty() && !closed) {
+                            if (termData.isNotEmpty() && !closed.get()) {
                                 onOutput(termData, 0, termData.size)
                             }
                         }
@@ -159,12 +164,17 @@ class EtTransport(
                     }
                 }
 
-                if (!closed) {
+                if (!closed.get()) {
+                    logger.d(TAG, "EOF")
+                    onDisconnect?.invoke(true)
+                }
+            } catch (_: java.io.EOFException) {
+                if (!closed.get()) {
                     logger.d(TAG, "EOF")
                     onDisconnect?.invoke(true)
                 }
             } catch (e: Exception) {
-                if (!closed) {
+                if (!closed.get()) {
                     logger.e(TAG, "Transport error: ${e.message}", e)
                     onDisconnect?.invoke(false)
                 }
@@ -180,12 +190,12 @@ class EtTransport(
      * Safe to call from any thread.
      */
     fun sendInput(data: ByteArray) {
-        if (closed) return
+        if (closed.get()) return
         if (writer == null || outputStream == null) return
         val copy = data.copyOf()
         try {
             writeExecutor.execute {
-                if (closed) return@execute
+                if (closed.get()) return@execute
                 val w = writer ?: return@execute
                 val out = outputStream ?: return@execute
                 try {
@@ -193,7 +203,7 @@ class EtTransport(
                     val encrypted = w.encrypt(payload)
                     EtProtocol.writeDataPacket(out, true, EtProtocol.HEADER_TERMINAL_BUFFER, encrypted)
                 } catch (e: Exception) {
-                    if (!closed) logger.e(TAG, "Send error", e)
+                    if (!closed.get()) logger.e(TAG, "Send error", e)
                 }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {}
@@ -203,11 +213,11 @@ class EtTransport(
      * Notify the ET server of a terminal resize.
      */
     fun resize(cols: Int, rows: Int) {
-        if (closed) return
+        if (closed.get()) return
         if (writer == null || outputStream == null) return
         try {
             writeExecutor.execute {
-                if (closed) return@execute
+                if (closed.get()) return@execute
                 val w = writer ?: return@execute
                 val out = outputStream ?: return@execute
                 try {
@@ -215,7 +225,7 @@ class EtTransport(
                     val encrypted = w.encrypt(payload)
                     EtProtocol.writeDataPacket(out, true, EtProtocol.HEADER_TERMINAL_INFO, encrypted)
                 } catch (e: Exception) {
-                    if (!closed) logger.e(TAG, "Resize error", e)
+                    if (!closed.get()) logger.e(TAG, "Resize error", e)
                 }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {}
@@ -226,21 +236,20 @@ class EtTransport(
         // Called from the read loop (already on IO thread), must serialize with writeExecutor
         try {
             writeExecutor.execute {
-                if (closed) return@execute
+                if (closed.get()) return@execute
                 val w = writer ?: return@execute
                 try {
                     val encrypted = w.encrypt(plaintext)
                     EtProtocol.writeDataPacket(out, true, header, encrypted)
                 } catch (e: Exception) {
-                    if (!closed) logger.e(TAG, "Send error", e)
+                    if (!closed.get()) logger.e(TAG, "Send error", e)
                 }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {}
     }
 
     override fun close() {
-        if (closed) return
-        closed = true
+        if (!closed.compareAndSet(false, true)) return
         val sock = socket
         socket = null
         outputStream = null

@@ -105,13 +105,19 @@ internal class SmbFileShareClient private constructor(
             val safeName = SftpPathResolver.leafName(localDisplayName.ifBlank { remotePath })
                 .replace(Regex("[\\\\/:*?\"<>|]"), "_")
             val targetFile = File(downloadDir, "${System.currentTimeMillis()}-$safeName")
+            val failedShare = share
             runCatching {
                 targetFile.outputStream().use { output -> downloadTo(remotePath, safeName, output, onProgress) }
             }.recoverCatching { error ->
-                if (!isStaleSmbSession(error)) throw error
                 targetFile.delete()
-                reconnectShare()
-                targetFile.outputStream().use { output -> downloadTo(remotePath, safeName, output, onProgress) }
+                if (!isStaleSmbSession(error)) throw error
+                reconnectShare(failedShare)
+                try {
+                    targetFile.outputStream().use { output -> downloadTo(remotePath, safeName, output, onProgress) }
+                } catch (retryError: Throwable) {
+                    targetFile.delete()
+                    throw retryError
+                }
             }.getOrThrow()
             TransferHandle("smb-download-${remotePath.hashCode()}-${System.currentTimeMillis()}", targetFile.name, 1f, TransferState.Complete, targetFile.absolutePath)
         }
@@ -196,8 +202,12 @@ internal class SmbFileShareClient private constructor(
         throw SshFailure.Unsupported("SMB does not support Unix chmod.")
     }
 
-    override suspend fun close(): Unit = withContext(Dispatchers.IO) {
+    @Volatile
+    private var closed = false
+
+    override suspend fun close(): Unit = withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
         synchronized(reconnectLock) {
+            closed = true
             closeHandles()
             password.fill('\u0000')
         }
@@ -205,19 +215,23 @@ internal class SmbFileShareClient private constructor(
     }
 
     private inline fun <T> withStaleShareRetry(operation: (DiskShare) -> T): T {
-        return runCatching { operation(share) }.recoverCatching { error ->
+        val failedShare = share
+        return runCatching { operation(failedShare) }.recoverCatching { error ->
             if (!isStaleSmbSession(error)) throw error
-            operation(reconnectShare())
+            operation(reconnectShare(failedShare))
         }.getOrThrow()
     }
 
-    private fun reconnectShare(): DiskShare = synchronized(reconnectLock) {
+    private fun reconnectShare(failedShare: DiskShare): DiskShare = synchronized(reconnectLock) {
+        if (closed) throw SshFailure.Network("SMB session is closed.")
+        if (share !== failedShare) return@synchronized share
         val nextClient = SMBClient()
         var nextConnection: Connection? = null
+        val passwordCopy = password.copyOf()
         try {
             val conn = nextClient.connect(target.host, target.port)
             nextConnection = conn
-            val nextSession = conn.authenticate(AuthenticationContext(target.username, password.copyOf(), target.domain))
+            val nextSession = conn.authenticate(AuthenticationContext(target.username, passwordCopy, target.domain))
             val nextShare = nextSession.connectShare(target.share) as? DiskShare
                 ?: throw SshFailure.Unsupported("SMB share '${target.share}' is not a disk share.")
             closeHandles()
@@ -230,6 +244,8 @@ internal class SmbFileShareClient private constructor(
             runCatching { nextConnection?.close() }
             runCatching { nextClient.close() }
             throw error
+        } finally {
+            passwordCopy.fill('\u0000')
         }
     }
 

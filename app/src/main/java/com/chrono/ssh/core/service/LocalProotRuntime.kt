@@ -112,7 +112,7 @@ object LocalProotRuntime {
         val safeDistroId = distroId.safeRootfsName()
         val rootfs = rootfsDir(context, distroId)
         val staging = File(rootfs.parentFile, "$safeDistroId.installing")
-        staging.deleteRecursively()
+        deleteTreeSafely(staging)
         staging.mkdirs()
         runCatching {
             input.use { raw -> extractTar(raw.archiveStream(archiveName), staging) }
@@ -126,26 +126,26 @@ object LocalProotRuntime {
             val backup = if (rootfs.exists()) File(rootfs.parentFile, "$safeDistroId.backup-${System.currentTimeMillis()}") else null
             rootfs.parentFile?.mkdirs()
             if (backup != null && !rootfs.renameTo(backup)) {
-                backup.deleteRecursively()
+                deleteTreeSafely(backup)
                 error("Could not stage backup of existing PRoot rootfs.")
             }
             val installed = runCatching {
                 if (!payloadRoot.renameTo(rootfs)) {
                     payloadRoot.copyRecursively(rootfs, overwrite = true)
-                    payloadRoot.deleteRecursively()
+                    deleteTreeSafely(payloadRoot)
                 }
             }
             if (installed.isFailure) {
-                rootfs.deleteRecursively()
+                deleteTreeSafely(rootfs)
                 backup?.renameTo(rootfs)
                 throw installed.exceptionOrNull()!!
             }
-            backup?.deleteRecursively()
+            backup?.let(::deleteTreeSafely)
         }.onFailure { failure ->
-            staging.deleteRecursively()
+            deleteTreeSafely(staging)
             throw failure
         }
-        staging.deleteRecursively()
+        deleteTreeSafely(staging)
         return rootfs.absolutePath
     }
 
@@ -188,7 +188,7 @@ object LocalProotRuntime {
     }
 
     fun clearRootfs(context: Context, distroId: String = DefaultDistroId) {
-        rootfsDir(context, distroId).deleteRecursively()
+        deleteTreeSafely(rootfsDir(context, distroId))
     }
 
     private fun prootCommand(
@@ -267,13 +267,20 @@ object LocalProotRuntime {
         return if (lower.endsWith(".gz") || lower.endsWith(".tgz")) GZIPInputStream(buffered) else buffered
     }
 
+    private const val MaxTarEntries = 200_000
+    private const val MaxExtractedBytes = 4L * 1024L * 1024L * 1024L // 4 GiB
+
     internal fun extractTar(input: InputStream, target: File) {
         val header = ByteArray(512)
         val canonicalRoot = target.canonicalFile
+        var entryCount = 0
+        var totalBytes = 0L
         while (true) {
             val read = input.readFullBlock(header)
             if (read == 0 || header.all { it == 0.toByte() }) return
             if (read != 512) error("Invalid tar header.")
+            entryCount += 1
+            require(entryCount <= MaxTarEntries) { "Tar archive exceeds maximum entry count ($MaxTarEntries)." }
             val name = tarString(header, 0, 100)
             val prefix = tarString(header, 345, 155)
             val path = listOf(prefix, name).filter { it.isNotBlank() }.joinToString("/")
@@ -294,9 +301,18 @@ object LocalProotRuntime {
                     val output = safeOutputFile(canonicalRoot, path)
                     validateSymlinkTarget(canonicalRoot, output, linkTarget)
                     output.parentFile?.mkdirs()
-                    runCatching { Os.symlink(linkTarget, output.absolutePath) }
+                    val safeLinkTarget = if (linkTarget.startsWith("/")) {
+                        val resolved = File(canonicalRoot, linkTarget.trimStart('/')).canonicalFile
+                        val parentPath = (output.parentFile ?: canonicalRoot).canonicalFile.toPath()
+                        parentPath.relativize(resolved.toPath()).toString().ifBlank { "." }
+                    } else {
+                        linkTarget
+                    }
+                    runCatching { Os.symlink(safeLinkTarget, output.absolutePath) }
                 }
                 '0', '\u0000' -> {
+                    totalBytes += size
+                    require(totalBytes <= MaxExtractedBytes) { "Tar archive exceeds maximum extracted size." }
                     val output = safeOutputFile(canonicalRoot, path)
                     output.parentFile?.mkdirs()
                     output.outputStream().use { out -> input.copyExactly(out, size) }
@@ -309,6 +325,19 @@ object LocalProotRuntime {
             val padding = (512 - (size % 512)) % 512
             input.skipExactly(padding)
         }
+    }
+
+    internal fun deleteTreeSafely(target: File) {
+        val path = target.toPath()
+        if (!java.nio.file.Files.exists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return
+        if (java.nio.file.Files.isSymbolicLink(path)) {
+            target.delete()
+            return
+        }
+        if (target.isDirectory) {
+            target.listFiles()?.forEach { child -> deleteTreeSafely(child) }
+        }
+        target.delete()
     }
 
     internal fun safeOutputFile(root: File, path: String): File {

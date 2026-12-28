@@ -285,7 +285,8 @@ class HostsScreenTest {
         assertEquals(snippet.tags, importedSnippet.tags)
         assertEquals(snippet.group, importedSnippet.group)
         assertEquals(snippet.favorite, importedSnippet.favorite)
-        assertEquals(snippet.confirmBeforeRun, importedSnippet.confirmBeforeRun)
+        assertTrue(importedSnippet.confirmBeforeRun)
+        assertTrue(!importedSnippet.autoRun)
         assertTrue(importedSnippet.createdAtEpochMillis > 0L)
     }
 

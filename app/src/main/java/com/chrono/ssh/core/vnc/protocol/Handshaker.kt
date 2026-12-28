@@ -46,10 +46,12 @@ object Handshaker {
         if (serverVersion.major < 3 || (serverVersion.major == 3 && serverVersion.minor < 3)) {
             throw HandshakingFailedException("Server version too old: $serverVersion")
         }
-        val clientVersion = ProtocolVersion(
-            major = minOf(serverVersion.major, 3),
-            minor = minOf(serverVersion.minor, 8),
-        )
+        val clientVersion = when {
+            serverVersion.major > 3 -> ProtocolVersion(3, 8)
+            serverVersion.minor >= 8 -> ProtocolVersion(3, 8)
+            serverVersion.minor == 7 -> ProtocolVersion(3, 7)
+            else -> ProtocolVersion(3, 3)
+        }
         clientVersion.encode(session.outputStream)
         session.protocolVersion = clientVersion
     }
@@ -70,21 +72,27 @@ object Handshaker {
             // Prefer VeNCrypt only when the user supplied a username (otherwise
             // plain VncAuth password-only is what most users expect).
             val hasUsername = session.config.usernameSupplier?.invoke()?.isNotEmpty() == true
+            var mustReadSecurityResult = version.atLeast(3, 8)
             when {
                 SEC_VENCRYPT in types && hasUsername -> {
                     session.outputStream.write(SEC_VENCRYPT)
                     session.outputStream.flush()
-                    negotiateVeNCrypt(session, socket, host)
+                    if (negotiateVeNCrypt(session, socket, host)) {
+                        mustReadSecurityResult = true
+                    }
                 }
                 SEC_VNC_AUTH in types -> {
                     session.outputStream.write(SEC_VNC_AUTH)
                     session.outputStream.flush()
                     authenticateVnc(session)
+                    mustReadSecurityResult = true
                 }
                 SEC_VENCRYPT in types -> {
                     session.outputStream.write(SEC_VENCRYPT)
                     session.outputStream.flush()
-                    negotiateVeNCrypt(session, socket, host)
+                    if (negotiateVeNCrypt(session, socket, host)) {
+                        mustReadSecurityResult = true
+                    }
                 }
                 SEC_NONE in types -> {
                     session.outputStream.write(SEC_NONE)
@@ -93,7 +101,7 @@ object Handshaker {
                 else -> throw HandshakingFailedException("No supported security types: $types")
             }
 
-            if (version.atLeast(3, 8)) {
+            if (mustReadSecurityResult) {
                 readSecurityResult(session)
             }
         } else {
@@ -119,7 +127,7 @@ object Handshaker {
 
     // --- VeNCrypt (type 19) ---
 
-    private fun negotiateVeNCrypt(session: VncSession, socket: Socket, host: String) {
+    private fun negotiateVeNCrypt(session: VncSession, socket: Socket, host: String): Boolean {
         val d = DataInputStream(session.inputStream)
         val o = DataOutputStream(session.outputStream)
 
@@ -147,12 +155,12 @@ object Handshaker {
         Log.d(TAG, "VeNCrypt sub-types: $subTypes")
 
         val chosen = when {
-            VENCRYPT_TLS_PLAIN in subTypes -> VENCRYPT_TLS_PLAIN
             VENCRYPT_X509_PLAIN in subTypes -> VENCRYPT_X509_PLAIN
-            VENCRYPT_TLS_VNC in subTypes -> VENCRYPT_TLS_VNC
+            VENCRYPT_TLS_PLAIN in subTypes -> VENCRYPT_TLS_PLAIN
             VENCRYPT_X509_VNC in subTypes -> VENCRYPT_X509_VNC
-            VENCRYPT_TLS_NONE in subTypes -> VENCRYPT_TLS_NONE
+            VENCRYPT_TLS_VNC in subTypes -> VENCRYPT_TLS_VNC
             VENCRYPT_X509_NONE in subTypes -> VENCRYPT_X509_NONE
+            VENCRYPT_TLS_NONE in subTypes -> VENCRYPT_TLS_NONE
             VENCRYPT_PLAIN in subTypes -> VENCRYPT_PLAIN
             else -> throw HandshakingFailedException(
                 "No supported VeNCrypt sub-type (offered: $subTypes)",
@@ -162,26 +170,36 @@ object Handshaker {
         o.writeInt(chosen)
         o.flush()
 
-        val needsTls = chosen in listOf(
-            VENCRYPT_TLS_NONE, VENCRYPT_TLS_VNC, VENCRYPT_TLS_PLAIN,
-            VENCRYPT_X509_NONE, VENCRYPT_X509_VNC, VENCRYPT_X509_PLAIN,
-        )
+        val isX509 = chosen in listOf(VENCRYPT_X509_NONE, VENCRYPT_X509_VNC, VENCRYPT_X509_PLAIN)
+        val needsTls = isX509 || chosen in listOf(VENCRYPT_TLS_NONE, VENCRYPT_TLS_VNC, VENCRYPT_TLS_PLAIN)
         if (needsTls) {
             // Per VeNCrypt 0.2 spec: 1 = accepted, 0 = refused before TLS handshake begins.
             val tlsAck = d.readUnsignedByte()
             if (tlsAck != 1) throw HandshakingFailedException("VeNCrypt sub-type refused: ack=$tlsAck")
-            upgradeToTls(session, socket, host)
+            upgradeToTls(session, socket, host, allowAnonCiphers = !isX509)
         }
 
-        when (chosen) {
-            VENCRYPT_TLS_NONE, VENCRYPT_X509_NONE -> { /* no further auth */ }
-            VENCRYPT_PLAIN, VENCRYPT_TLS_PLAIN, VENCRYPT_X509_PLAIN -> authenticatePlain(session)
-            VENCRYPT_TLS_VNC, VENCRYPT_X509_VNC -> authenticateVnc(session)
+        return when (chosen) {
+            VENCRYPT_TLS_NONE, VENCRYPT_X509_NONE -> false
+            VENCRYPT_PLAIN, VENCRYPT_TLS_PLAIN, VENCRYPT_X509_PLAIN -> {
+                authenticatePlain(session)
+                true
+            }
+            VENCRYPT_TLS_VNC, VENCRYPT_X509_VNC -> {
+                authenticateVnc(session)
+                true
+            }
+            else -> false
         }
     }
 
-    private fun upgradeToTls(session: VncSession, socket: Socket, host: String) {
-        Log.d(TAG, "Upgrading socket to TLS (anonymous + trust-all)")
+    private fun upgradeToTls(
+        session: VncSession,
+        socket: Socket,
+        host: String,
+        allowAnonCiphers: Boolean,
+    ) {
+        Log.d(TAG, "Upgrading socket to TLS (allowAnonCiphers=$allowAnonCiphers)")
         val ctx = SSLContext.getInstance("TLS")
         val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
@@ -194,17 +212,19 @@ object Handshaker {
         val sslSocket = factory.createSocket(socket, host, socket.port, true) as SSLSocket
         sslSocket.useClientMode = true
 
-        try {
-            val anonSuites = sslSocket.supportedCipherSuites.filter {
-                it.contains("anon", ignoreCase = true)
+        if (allowAnonCiphers) {
+            try {
+                val anonSuites = sslSocket.supportedCipherSuites.filter {
+                    it.contains("anon", ignoreCase = true)
+                }
+                val regularSuites = sslSocket.enabledCipherSuites.toList()
+                val combined = (anonSuites + regularSuites).distinct().toTypedArray()
+                if (combined.isNotEmpty()) {
+                    sslSocket.enabledCipherSuites = combined
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to enable anon cipher suites: ${e.message}")
             }
-            val regularSuites = sslSocket.enabledCipherSuites.toList()
-            val combined = (anonSuites + regularSuites).distinct().toTypedArray()
-            if (combined.isNotEmpty()) {
-                sslSocket.enabledCipherSuites = combined
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to enable anon cipher suites: ${e.message}")
         }
 
         sslSocket.startHandshake()

@@ -57,7 +57,7 @@ import com.chrono.ssh.core.model.ServerProfile
 import com.chrono.ssh.core.rdp.MouseButton
 import com.chrono.ssh.core.rdp.RdpSession
 import com.chrono.ssh.core.rdp.SocksProxyConfig
-import com.chrono.ssh.core.rdp.typeRdpChar
+import com.chrono.ssh.core.rdp.typeRdpText
 import com.chrono.ssh.core.service.SshTransport
 import com.chrono.ssh.ui.design.CircleIconButton
 import com.chrono.ssh.ui.design.DeckCard
@@ -153,6 +153,11 @@ fun RdpViewerScreen(
         val toClose = session
         session = null
         isConnecting = false
+        dragActive = false
+        downScreenPoint = null
+        frame = null
+        cursorBitmap = null
+        lastRemotePoint = null
         val forwardToStop = activeForwardId
         activeForwardId = null
         if (toClose != null || forwardToStop != null) {
@@ -202,7 +207,8 @@ fun RdpViewerScreen(
                         )
                         createdForwardId = forwardId
                         val socksPort = forwardStatus.boundAddress.substringAfterLast(":").toIntOrNull()
-                            ?: error("SOCKS tunnel did not return a local port.")
+                            ?.takeIf { it in 1..65535 }
+                            ?: error("SOCKS tunnel did not return a valid local port.")
                         Triple(server.host, server.port, SocksProxyConfig("127.0.0.1", socksPort.toUShort()))
                     } else {
                         Triple(server.host, server.port, null)
@@ -225,9 +231,7 @@ fun RdpViewerScreen(
                         scope.launch {
                             if (session === createdSession) {
                                 diagnosticsText = appendViewerDiagnostics(diagnosticsText, drainViewerDiagnostics(verboseBuffer).orEmpty())
-                                status = "Disconnected"
-                                session = null
-                                isConnecting = false
+                                disconnect("Disconnected")
                             }
                         }
                     },
@@ -279,7 +283,7 @@ fun RdpViewerScreen(
             } catch (e: CancellationException) {
                 val toClose = createdSession
                 val forwardToStop = createdForwardId
-                withContext(Dispatchers.IO) {
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
                     runCatching { toClose?.close() }
                     if (forwardToStop != null) runCatching { sshTransport.stopForward(forwardToStop) }
                 }
@@ -364,6 +368,12 @@ fun RdpViewerScreen(
                 .onSizeChanged { viewerSize = it }
                 .pointerInteropFilter { event ->
                     val activeRdp = session ?: return@pointerInteropFilter false
+                    if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                        if (dragActive) enqueueInput { activeRdp.sendMouseButton(MouseButton.LEFT, false) }
+                        dragActive = false
+                        downScreenPoint = null
+                        return@pointerInteropFilter true
+                    }
                     val remote = remotePoint(event.x, event.y) ?: return@pointerInteropFilter false
                     when (event.actionMasked) {
                         MotionEvent.ACTION_DOWN -> {
@@ -400,14 +410,10 @@ fun RdpViewerScreen(
                             downScreenPoint = null
                             true
                         }
-                        MotionEvent.ACTION_CANCEL -> {
-                            if (dragActive) enqueueInput { activeRdp.sendMouseButton(MouseButton.LEFT, false) }
-                            dragActive = false
-                            downScreenPoint = null
-                            true
-                        }
                         MotionEvent.ACTION_SCROLL -> {
-                            val delta = if (event.getAxisValue(MotionEvent.AXIS_VSCROLL) > 0f) 120 else -120
+                            val vscroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                            if (vscroll == 0f) return@pointerInteropFilter false
+                            val delta = if (vscroll > 0f) 120 else -120
                             lastRemotePoint = remote
                             enqueueInput {
                                 activeRdp.sendMouseMove(remote.first, remote.second)
@@ -435,6 +441,11 @@ fun RdpViewerScreen(
             } else {
                 Image(bitmap = bitmap.asImageBitmap(), contentDescription = "RDP framebuffer", modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
                 val cursor = cursorBitmap
+                val cursorScale = if (bitmap.width > 0 && bitmap.height > 0 && viewerSize.width > 0 && viewerSize.height > 0) {
+                    minOf(viewerSize.width / bitmap.width.toFloat(), viewerSize.height / bitmap.height.toFloat()).takeIf { it > 0f } ?: 1f
+                } else {
+                    1f
+                }
                 val cursorAt = lastRemotePoint?.let { screenPoint(it, cursorHotspot) }
                 if (cursor != null && !cursor.isRecycled && cursorAt != null) {
                     Image(
@@ -444,8 +455,8 @@ fun RdpViewerScreen(
                             .align(Alignment.TopStart)
                             .offset { cursorAt }
                             .size(
-                                width = with(density) { cursor.width.toDp() },
-                                height = with(density) { cursor.height.toDp() }
+                                width = with(density) { (cursor.width * cursorScale).toDp() },
+                                height = with(density) { (cursor.height * cursorScale).toDp() }
                             )
                     )
                 }
@@ -479,16 +490,14 @@ fun RdpViewerScreen(
                         val text = remoteText
                         if (activeRdp != null && text.isNotEmpty()) {
                             enqueueInput {
-                                text.forEach { ch ->
-                                    typeRdpChar(
-                                        ch = ch,
-                                        sendKey = { scancode, pressed -> activeRdp.sendKey(scancode, pressed) },
-                                        sendUnicode = { codepoint ->
-                                            activeRdp.sendUnicodeKey(codepoint, true)
-                                            activeRdp.sendUnicodeKey(codepoint, false)
-                                        }
-                                    )
-                                }
+                                typeRdpText(
+                                    text = text,
+                                    sendKey = { scancode, pressed -> activeRdp.sendKey(scancode, pressed) },
+                                    sendUnicode = { codepoint ->
+                                        activeRdp.sendUnicodeKey(codepoint, true)
+                                        activeRdp.sendUnicodeKey(codepoint, false)
+                                    }
+                                )
                             }
                         }
                     }

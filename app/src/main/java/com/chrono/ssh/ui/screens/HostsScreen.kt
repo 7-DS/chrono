@@ -4492,6 +4492,7 @@ private fun AddPrivateKeyCredentialDialog(
     onConfirm: (String, String, String, Boolean) -> Unit
 ) {
     val context = LocalContext.current
+    val dialogScope = rememberCoroutineScope()
     var label by remember { mutableStateOf("Private key identity") }
     var secret by remember { mutableStateOf("") }
     var passphrase by remember { mutableStateOf("") }
@@ -4547,10 +4548,32 @@ private fun AddPrivateKeyCredentialDialog(
                         }
                     }
                     HostAction("Ed25519") {
-                        setPrivateKey(SshKeyGenerator.ed25519(label.ifBlank { "chronossh" }).privateKeyPem, resetPassphrase = true)
+                        val keyLabel = label.ifBlank { "chronossh" }
+                        dialogScope.launch {
+                            runCatching {
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                                    SshKeyGenerator.ed25519(keyLabel).privateKeyPem
+                                }
+                            }.onSuccess { pem ->
+                                setPrivateKey(pem, resetPassphrase = true)
+                            }.onFailure { failure ->
+                                error = "Key generation failed: ${failure.message ?: failure::class.java.simpleName}"
+                            }
+                        }
                     }
                     HostAction("RSA") {
-                        setPrivateKey(SshKeyGenerator.rsa(label.ifBlank { "chronossh" }).privateKeyPem, resetPassphrase = true)
+                        val keyLabel = label.ifBlank { "chronossh" }
+                        dialogScope.launch {
+                            runCatching {
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                                    SshKeyGenerator.rsa(keyLabel).privateKeyPem
+                                }
+                            }.onSuccess { pem ->
+                                setPrivateKey(pem, resetPassphrase = true)
+                            }.onFailure { failure ->
+                                error = "Key generation failed: ${failure.message ?: failure::class.java.simpleName}"
+                            }
+                        }
                     }
                 }
                 Spacer(Modifier.height(10.dp))

@@ -2108,7 +2108,7 @@ fun ChronoSSHApp(
 
     LaunchedEffect(Unit) {
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            listOf("ssh-keys", "vault-shares").forEach { dirName ->
+            listOf("ssh-keys", "vault-shares", "host-qr-shares").forEach { dirName ->
                 runCatching {
                     val dir = java.io.File(context.applicationContext.cacheDir, dirName)
                     if (dir.exists()) dir.listFiles()?.forEach { file -> runCatching { file.delete() } }
@@ -2250,19 +2250,33 @@ private fun AppLockScreen(
 ) {
     var pin by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
+    var checking by remember { mutableStateOf(false) }
+    val unlockScope = rememberCoroutineScope()
     fun unlock() {
-        appLockRecoveredSettings(settings, pin)?.let { recovered ->
+        if (checking) return
+        val candidatePin = pin
+        appLockRecoveredSettings(settings, candidatePin)?.let { recovered ->
             error = null
             onRecoveredSettings(recovered)
             onUnlocked()
             return
         }
-        if (PinLockPolicy.verify(pin, settings.appLockPinHash, settings.appLockPinSalt)) {
-            error = null
-            onUnlocked()
-        } else {
-            error = "Incorrect PIN."
-            pin = ""
+        checking = true
+        unlockScope.launch {
+            val verified = try {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    PinLockPolicy.verify(candidatePin, settings.appLockPinHash, settings.appLockPinSalt)
+                }
+            } finally {
+                checking = false
+            }
+            if (verified) {
+                error = null
+                onUnlocked()
+            } else {
+                error = "Incorrect PIN."
+                pin = ""
+            }
         }
     }
     BackHandler(enabled = true) {}

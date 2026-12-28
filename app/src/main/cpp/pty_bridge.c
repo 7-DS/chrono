@@ -5,11 +5,18 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <android/log.h>
 
 #define TAG "ChronoPtyBridge"
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+static unsigned short clamp_winsize(jint value) {
+    if (value < 0) return 0;
+    if (value > 65535) return 65535;
+    return (unsigned short)value;
+}
 
 JNIEXPORT jintArray JNICALL
 Java_com_chrono_ssh_core_service_PtyBridge_nativeForkPty(
@@ -29,6 +36,7 @@ Java_com_chrono_ssh_core_service_PtyBridge_nativeForkPty(
 
     const char *cmd = (*env)->GetStringUTFChars(env, jCmd, NULL);
     if (!cmd) {
+        if ((*env)->ExceptionCheck(env)) return NULL;
         (*env)->SetIntArrayRegion(env, result, 0, 2, buf);
         return result;
     }
@@ -82,8 +90,8 @@ Java_com_chrono_ssh_core_service_PtyBridge_nativeForkPty(
     } else {
         struct winsize ws;
         memset(&ws, 0, sizeof(ws));
-        ws.ws_row = rows;
-        ws.ws_col = cols;
+        ws.ws_row = clamp_winsize(rows);
+        ws.ws_col = clamp_winsize(cols);
 
         int masterFd;
         pid_t pid = forkpty(&masterFd, NULL, NULL, &ws);
@@ -97,6 +105,10 @@ Java_com_chrono_ssh_core_service_PtyBridge_nativeForkPty(
             execve(cmd, argv, envp);
             _exit(127);
         } else {
+            int flags = fcntl(masterFd, F_GETFD);
+            if (flags >= 0) {
+                fcntl(masterFd, F_SETFD, flags | FD_CLOEXEC);
+            }
             buf[0] = masterFd;
             buf[1] = pid;
         }
@@ -120,6 +132,7 @@ Java_com_chrono_ssh_core_service_PtyBridge_nativeForkPty(
     free(envp);
     free(envRefs);
 
+    if ((*env)->ExceptionCheck(env)) return NULL;
     (*env)->SetIntArrayRegion(env, result, 0, 2, buf);
     return result;
 }
@@ -129,10 +142,11 @@ Java_com_chrono_ssh_core_service_PtyBridge_nativeSetSize(
     JNIEnv *env, jclass cls,
     jint fd, jint rows, jint cols)
 {
+    if (fd < 0) return -1;
     struct winsize ws;
     memset(&ws, 0, sizeof(ws));
-    ws.ws_row = rows;
-    ws.ws_col = cols;
+    ws.ws_row = clamp_winsize(rows);
+    ws.ws_col = clamp_winsize(cols);
     return ioctl(fd, TIOCSWINSZ, &ws);
 }
 
@@ -140,8 +154,13 @@ JNIEXPORT jint JNICALL
 Java_com_chrono_ssh_core_service_PtyBridge_nativeWaitPid(
     JNIEnv *env, jclass cls, jint pid)
 {
+    if (pid <= 0) return -1;
     int status;
-    if (waitpid(pid, &status, 0) < 0) return -1;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited < 0) return -1;
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return -1;

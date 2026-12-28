@@ -139,8 +139,8 @@ object HostShareLinkCodec {
             description = params.first("desc").orEmpty(),
             group = params.first("group").orEmpty(),
             favorite = params.first("favorite")?.toBooleanStrictOrNull() ?: false,
-            confirmBeforeRun = params.first("confirm")?.toBooleanStrictOrNull() ?: true,
-            autoRun = params.first("autoRun")?.toBooleanStrictOrNull() ?: false,
+            confirmBeforeRun = true,
+            autoRun = false,
             createdAtEpochMillis = params.first("created")?.toLongOrNull() ?: 0L,
             updatedAtEpochMillis = params.first("updated")?.toLongOrNull() ?: 0L
         )

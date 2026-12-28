@@ -19,21 +19,31 @@ class TcpReachabilityProbe(
     suspend fun probe(profile: ServerProfile): ReachabilityResult = withContext(Dispatchers.IO) {
         var connected = false
         var errorMessage: String? = null
+        val effectiveTimeoutMs = timeoutMs.coerceAtLeast(100)
         val elapsed = measureTimeMillis {
-            try {
-                kotlinx.coroutines.withTimeout(timeoutMs.toLong().coerceAtLeast(100L) + 250L) {
-                    val address = java.net.InetAddress.getByName(profile.host)
-                    Socket().use { socket ->
-                        socket.connect(InetSocketAddress(address, profile.port), timeoutMs)
-                        connected = true
+            if (profile.port !in 1..65535) {
+                errorMessage = "Invalid port ${profile.port}"
+            } else {
+                var activeSocket: Socket? = null
+                try {
+                    kotlinx.coroutines.withTimeout(effectiveTimeoutMs.toLong() + 250L) {
+                        val address = java.net.InetAddress.getByName(profile.host)
+                        val socket = Socket()
+                        activeSocket = socket
+                        socket.use {
+                            it.connect(InetSocketAddress(address, profile.port), effectiveTimeoutMs)
+                            connected = true
+                        }
                     }
+                } catch (error: kotlinx.coroutines.TimeoutCancellationException) {
+                    errorMessage = "Timed out after $effectiveTimeoutMs ms"
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    errorMessage = error.message ?: error::class.java.simpleName
+                } finally {
+                    runCatching { activeSocket?.close() }
                 }
-            } catch (error: kotlinx.coroutines.TimeoutCancellationException) {
-                errorMessage = "Timed out after ${timeoutMs} ms"
-            } catch (error: kotlinx.coroutines.CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                errorMessage = error.message ?: error::class.java.simpleName
             }
         }.toInt()
 

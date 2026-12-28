@@ -88,7 +88,7 @@ class EtShellSession(
         closeHandler = onClosed
     }
 
-    override suspend fun close(): Unit = withContext(Dispatchers.IO) {
+    override suspend fun close(): Unit = withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
         if (!closed.compareAndSet(false, true)) return@withContext
         transport.close()
         runCatching { bootstrapConnection.close() }
@@ -106,6 +106,8 @@ data class EtBootstrap(
     init {
         require(port in 1..65535) { "ET port must be between 1 and 65535." }
     }
+
+    override fun toString(): String = "EtBootstrap(serverHost=$serverHost, port=$port, clientId=$clientId, passkey=<redacted>)"
 }
 
 internal data class ParsedEtIdPasskey(val clientId: String, val passkey: String)

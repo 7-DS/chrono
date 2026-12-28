@@ -24,6 +24,8 @@ import java.util.zip.Inflater
 private const val MAX_RRE_SUBRECTS = 200_000
 private const val MAX_COMPRESSED_BYTES = 64 * 1024 * 1024
 private const val MAX_CURSOR_DIMENSION = 1024
+private const val MAX_FRAMEBUFFER_DIMENSION = 8192
+private const val MAX_RAW_PIXELS = 32 * 1024 * 1024
 
 /**
  * Manages the VNC framebuffer as an Android Bitmap.
@@ -33,10 +35,13 @@ class Framebuffer(private val session: VncSession) : Closeable {
 
     private val colorMap = ConcurrentHashMap<Long, ColorMapEntry>()
     private var frame: Bitmap = Bitmap.createBitmap(
-        session.framebufferWidth.coerceAtLeast(1),
-        session.framebufferHeight.coerceAtLeast(1),
+        session.framebufferWidth.coerceIn(1, MAX_FRAMEBUFFER_DIMENSION),
+        session.framebufferHeight.coerceIn(1, MAX_FRAMEBUFFER_DIMENSION),
         Bitmap.Config.ARGB_8888,
     )
+    private val frameLock = Any()
+    @Volatile
+    private var closed = false
     private val canvas = Canvas(frame)
     private val paint = Paint()
 
@@ -51,6 +56,7 @@ class Framebuffer(private val session: VncSession) : Closeable {
     private var pixelBuf = IntArray(0)
 
     fun processUpdate(update: FramebufferUpdate, input: InputStream = session.inputStream) {
+        if (closed) return
         try {
             var pixelsChanged = false
             for (i in 0 until update.numberOfRectangles) {
@@ -108,8 +114,11 @@ class Framebuffer(private val session: VncSession) : Closeable {
     private fun notifyUpdate() {
         val listener = session.config.onScreenUpdate ?: return
         // Copy the bitmap for thread-safe delivery to the UI
-        if (!frame.isRecycled) {
-            listener(frame.copy(Bitmap.Config.ARGB_8888, false))
+        val copy = synchronized(frameLock) {
+            if (closed || frame.isRecycled) null else frame.copy(Bitmap.Config.ARGB_8888, false)
+        }
+        if (copy != null) {
+            listener(copy)
         }
     }
 
@@ -117,19 +126,25 @@ class Framebuffer(private val session: VncSession) : Closeable {
         val w = rect.width
         val h = rect.height
         if (w <= 0 || h <= 0) return false
+        if (w > MAX_FRAMEBUFFER_DIMENSION || h > MAX_FRAMEBUFFER_DIMENSION) {
+            throw VncException("Framebuffer dimensions exceed limit: ${w}x$h")
+        }
         session.framebufferWidth = w
         session.framebufferHeight = h
         session.needsFullRefresh = true
-        val old = frame
-        val next = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val newCanvas = Canvas(next)
-        if (!old.isRecycled) {
-            newCanvas.drawBitmap(old, 0f, 0f, null)
-        }
-        frame = next
-        canvas.setBitmap(frame)
-        if (!old.isRecycled) {
-            old.recycle()
+        synchronized(frameLock) {
+            if (closed) return false
+            val old = frame
+            val next = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val newCanvas = Canvas(next)
+            if (!old.isRecycled) {
+                newCanvas.drawBitmap(old, 0f, 0f, null)
+            }
+            frame = next
+            canvas.setBitmap(frame)
+            if (!old.isRecycled) {
+                old.recycle()
+            }
         }
         return true
     }
@@ -146,7 +161,7 @@ class Framebuffer(private val session: VncSession) : Closeable {
     private fun checkedPixelCount(w: Int, h: Int): Int {
         if (w <= 0 || h <= 0) return 0
         val count = w.toLong() * h.toLong()
-        if (count > Int.MAX_VALUE / 4) {
+        if (count > MAX_RAW_PIXELS) {
             throw VncException("Framebuffer rectangle too large: ${w}x$h")
         }
         return count.toInt()
@@ -402,7 +417,7 @@ class Framebuffer(private val session: VncSession) : Closeable {
                 while (filled < numPixels) {
                     val color = readCpixel(pf)
                     val runLen = readRunLength()
-                    val end = minOf(filled + runLen, numPixels)
+                    val end = filled + minOf(runLen, numPixels - filled)
                     for (i in filled until end) pixelBuf[i] = color
                     filled = end
                 }
@@ -420,7 +435,7 @@ class Framebuffer(private val session: VncSession) : Closeable {
                     val idx = raw and 0x7F
                     val color = if (idx < palette.size) palette[idx] else 0xFF000000.toInt()
                     val runLen = if (runTop) readRunLength() else 1
-                    val end = minOf(filled + runLen, numPixels)
+                    val end = filled + minOf(runLen, numPixels - filled)
                     for (i in filled until end) pixelBuf[i] = color
                     filled = end
                 }
@@ -594,6 +609,12 @@ class Framebuffer(private val session: VncSession) : Closeable {
     }
 
     override fun close() {
+        synchronized(frameLock) {
+            closed = true
+            if (!frame.isRecycled) {
+                frame.recycle()
+            }
+        }
         try { zlibInflater.end() } catch (_: Exception) {}
         try { zrleInflater.end() } catch (_: Exception) {}
     }
@@ -630,7 +651,7 @@ class Framebuffer(private val session: VncSession) : Closeable {
             while (limit == 0) {
                 limit = inflater.inflate(buf)
                 if (limit == 0) {
-                    if (inflater.finished() || inflater.needsInput()) {
+                    if (inflater.finished() || inflater.needsInput() || inflater.needsDictionary()) {
                         throw IOException("Inflater underflow: no more input available")
                     }
                 }

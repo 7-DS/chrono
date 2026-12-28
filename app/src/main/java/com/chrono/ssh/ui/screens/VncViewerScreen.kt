@@ -154,6 +154,11 @@ fun VncViewerScreen(
         client = null
         isConnected = false
         isConnecting = false
+        dragActive = false
+        downScreenPoint = null
+        frame = null
+        cursorBitmap = null
+        lastRemotePoint = null
         val forwardToStop = activeForwardId
         activeForwardId = null
         if (toClose != null || forwardToStop != null) {
@@ -221,10 +226,8 @@ fun VncViewerScreen(
                         scope.launch {
                             if (client === createdClient) {
                                 val message = error.message ?: error::class.java.simpleName
-                                status = message
-                                isConnected = false
-                                isConnecting = false
                                 onConnectionEvent(ConnectionEventLevel.Error, "VNC failed: $message")
+                                disconnect(message)
                             }
                         }
                     }
@@ -260,7 +263,8 @@ fun VncViewerScreen(
                         )
                         createdForwardId = forwardId
                         val localPort = forwardStatus.boundAddress.substringAfterLast(":").toIntOrNull()
-                            ?: error("Tunnel did not return a local port.")
+                            ?.takeIf { it in 1..65535 }
+                            ?: error("Tunnel did not return a valid local port.")
                         "127.0.0.1" to localPort
                     } else {
                         server.host to server.port
@@ -279,7 +283,7 @@ fun VncViewerScreen(
             } catch (e: CancellationException) {
                 val toClose = createdClient
                 val forwardToStop = createdForwardId
-                withContext(Dispatchers.IO) {
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
                     runCatching { toClose?.close() }
                     if (forwardToStop != null) runCatching { sshTransport.stopForward(forwardToStop) }
                 }
@@ -358,6 +362,13 @@ fun VncViewerScreen(
                 .pointerInteropFilter { event ->
                     if (server.vncConfig.viewOnly) return@pointerInteropFilter false
                     val activeClient = client ?: return@pointerInteropFilter false
+                    if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                        val wasDrag = dragActive
+                        if (wasDrag) enqueueInput { activeClient.updateMouseButton(1, false) }
+                        dragActive = false
+                        downScreenPoint = null
+                        return@pointerInteropFilter true
+                    }
                     val remote = remotePoint(event.x, event.y) ?: return@pointerInteropFilter false
                     when (event.actionMasked) {
                         MotionEvent.ACTION_DOWN -> {
@@ -394,15 +405,10 @@ fun VncViewerScreen(
                             downScreenPoint = null
                             true
                         }
-                        MotionEvent.ACTION_CANCEL -> {
-                            val wasDrag = dragActive
-                            if (wasDrag) enqueueInput { activeClient.updateMouseButton(1, false) }
-                            dragActive = false
-                            downScreenPoint = null
-                            true
-                        }
                         MotionEvent.ACTION_SCROLL -> {
-                            val wheelButton = if (event.getAxisValue(MotionEvent.AXIS_VSCROLL) > 0f) 4 else 5
+                            val vscroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                            if (vscroll == 0f) return@pointerInteropFilter false
+                            val wheelButton = if (vscroll > 0f) 4 else 5
                             lastRemotePoint = remote
                             enqueueInput {
                                 activeClient.moveMouse(remote.first, remote.second)
@@ -438,6 +444,11 @@ fun VncViewerScreen(
                     contentScale = ContentScale.Fit
                 )
                 val cursor = cursorBitmap
+                val cursorScale = if (bitmap.width > 0 && bitmap.height > 0 && viewerSize.width > 0 && viewerSize.height > 0) {
+                    minOf(viewerSize.width / bitmap.width.toFloat(), viewerSize.height / bitmap.height.toFloat()).takeIf { it > 0f } ?: 1f
+                } else {
+                    1f
+                }
                 val cursorAt = lastRemotePoint?.let { screenPoint(it, cursorHotspot) }
                 if (cursor != null && !cursor.isRecycled && cursorAt != null) {
                     Image(
@@ -447,8 +458,8 @@ fun VncViewerScreen(
                             .align(Alignment.TopStart)
                             .offset { cursorAt }
                             .size(
-                                width = with(density) { cursor.width.toDp() },
-                                height = with(density) { cursor.height.toDp() }
+                                width = with(density) { (cursor.width * cursorScale).toDp() },
+                                height = with(density) { (cursor.height * cursorScale).toDp() }
                             )
                     )
                 }

@@ -29,7 +29,7 @@ class MoshShellSession(
     private val transcript = StringBuilder()
     @Volatile private var outputSink: (ByteArray) -> Unit = {}
     @Volatile private var closeHandler: () -> Unit = {}
-    private val transport = MoshTransport(
+    private val transport: MoshTransport = MoshTransport(
         serverIp = bootstrap.serverIp,
         port = bootstrap.port,
         key = bootstrap.key,
@@ -44,6 +44,7 @@ class MoshShellSession(
         },
         onDisconnect = {
             if (closed.compareAndSet(false, true)) {
+                runCatching { transport.close() }
                 runCatching { bootstrapConnection.close() }
                 closeHandler()
                 scope.cancel()
@@ -95,7 +96,7 @@ class MoshShellSession(
         closeHandler = onClosed
     }
 
-    override suspend fun close(): Unit = withContext(Dispatchers.IO) {
+    override suspend fun close(): Unit = withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
         if (!closed.compareAndSet(false, true)) return@withContext
         transport.close()
         runCatching { bootstrapConnection.close() }
@@ -113,6 +114,8 @@ data class MoshBootstrap(
         require(port in 1..65535) { "Mosh port must be between 1 and 65535." }
         require(MoshBootstrapParser.isValidKey(key)) { "Mosh key is malformed or weak." }
     }
+
+    override fun toString(): String = "MoshBootstrap(serverIp=$serverIp, port=$port, key=<redacted>)"
 }
 
 internal object MoshTerminalModes {

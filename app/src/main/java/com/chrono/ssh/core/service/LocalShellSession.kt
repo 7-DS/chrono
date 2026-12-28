@@ -104,23 +104,29 @@ class LocalShellSession(
         val stderrReader = Thread({
             runCatching { proc.errorStream.use { copyBounded(it, stderrOut, maxBytes) } }
         }, "chrono-local-stderr").apply { isDaemon = true; start() }
-        val finished = proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
-        if (!finished) {
-            proc.destroyForcibly()
+        try {
+            val finished = proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                runCatching { proc.inputStream.close() }
+                runCatching { proc.errorStream.close() }
+                runCatching { stdoutReader.join(500) }
+                runCatching { stderrReader.join(500) }
+                return@withContext CommandResult(command, -1, "", "Command timed out after ${timeoutSeconds}s.")
+            }
+            runCatching { stdoutReader.join(2_000) }
+            runCatching { stderrReader.join(2_000) }
+            CommandResult(
+                command = command,
+                exitCode = proc.exitValue(),
+                stdout = stdoutOut.toString(Charsets.UTF_8.name()),
+                stderr = stderrOut.toString(Charsets.UTF_8.name())
+            )
+        } finally {
+            if (proc.isAlive) proc.destroyForcibly()
             runCatching { proc.inputStream.close() }
             runCatching { proc.errorStream.close() }
-            runCatching { stdoutReader.join(500) }
-            runCatching { stderrReader.join(500) }
-            return@withContext CommandResult(command, -1, "", "Command timed out after ${timeoutSeconds}s.")
         }
-        runCatching { stdoutReader.join(2_000) }
-        runCatching { stderrReader.join(2_000) }
-        CommandResult(
-            command = command,
-            exitCode = proc.exitValue(),
-            stdout = stdoutOut.toString(Charsets.UTF_8.name()),
-            stderr = stderrOut.toString(Charsets.UTF_8.name())
-        )
     }
 
     override suspend fun resizeTerminal(columns: Int, rows: Int) {
@@ -144,7 +150,7 @@ class LocalShellSession(
         closeHandler = onClosed
     }
 
-    override suspend fun close(): Unit = withContext(Dispatchers.IO) {
+    override suspend fun close(): Unit = withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
         val pid = childPid
         closePty()
         reapChildOnce(pid)

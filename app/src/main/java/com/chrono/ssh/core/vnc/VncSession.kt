@@ -101,8 +101,9 @@ class VncSession(
     fun waitForFramebufferUpdate(timeoutMs: Long): Boolean {
         fbLock.lock()
         try {
-            if (!fbUpdated && !closed) {
-                fbCondition.await(timeoutMs, TimeUnit.MILLISECONDS)
+            var remainingNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0L))
+            while (!fbUpdated && !closed && remainingNanos > 0L) {
+                remainingNanos = fbCondition.awaitNanos(remainingNanos)
             }
             val got = fbUpdated
             fbUpdated = false
@@ -132,8 +133,9 @@ class VncSession(
     fun waitForInput(timeoutMs: Long): Boolean {
         inputLock.lock()
         try {
-            if (!inputPending && !closed) {
-                inputCondition.await(timeoutMs, TimeUnit.MILLISECONDS)
+            var remainingNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0L))
+            while (!inputPending && !closed && remainingNanos > 0L) {
+                remainingNanos = inputCondition.awaitNanos(remainingNanos)
             }
             val signalled = inputPending
             inputPending = false
@@ -211,6 +213,7 @@ class VncSession(
 
     fun sendMessage(msg: Encodable) {
         if (closed) return
+        var writeError: IOException? = null
         outputLock.lock()
         try {
             if (closed) return
@@ -219,10 +222,13 @@ class VncSession(
             out.flush()
         } catch (e: IOException) {
             if (!closed) {
-                onWriteError?.invoke(e)
+                writeError = e
             }
         } finally {
             outputLock.unlock()
+        }
+        if (writeError != null && !closed) {
+            onWriteError?.invoke(writeError)
         }
     }
 

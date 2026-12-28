@@ -78,28 +78,40 @@ class UptimeMonitoringForegroundService : Service() {
         val repository = ChronoSSHRepository(applicationContext)
         val probe = TcpReachabilityProbe()
         while (coroutineContext.isActive) {
-            val settings = repository.loadSettings()
-            if (!settings.uptimeBackgroundMonitoringEnabled) {
-                stopSelf()
-                break
-            }
-            val servers = repository.loadEnabledMonitoringServersSnapshot()
-            servers.forEach { server ->
-                val result = runCatching { probe.probe(server) }.getOrElse { error ->
-                    ReachabilityResult(
-                        reachable = false,
-                        latencyMs = null,
-                        message = "TCP probe failed for ${server.host}:${server.port}: ${error.message ?: error::class.java.simpleName}"
+            var sleepSeconds = 30L
+            try {
+                val settings = repository.loadSettings()
+                if (!settings.uptimeBackgroundMonitoringEnabled) {
+                    stopSelf()
+                    break
+                }
+                sleepSeconds = ServerStatusRefreshPolicy.liveLoopSeconds(settings.autoRefreshSeconds).toLong()
+                val servers = repository.loadEnabledMonitoringServersSnapshot()
+                servers.forEach { server ->
+                    val result = try {
+                        probe.probe(server)
+                    } catch (error: kotlinx.coroutines.CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        ReachabilityResult(
+                            reachable = false,
+                            latencyMs = null,
+                            message = "TCP probe failed for ${server.host}:${server.port}: ${error.message ?: error::class.java.simpleName}"
+                        )
+                    }
+                    repository.updateProbeResult(
+                        serverId = server.id,
+                        status = if (result.reachable) ServerStatus.Online else ServerStatus.Offline,
+                        latencyMs = result.latencyMs,
+                        message = result.message
                     )
                 }
-                repository.updateProbeResult(
-                    serverId = server.id,
-                    status = if (result.reachable) ServerStatus.Online else ServerStatus.Offline,
-                    latencyMs = result.latencyMs,
-                    message = result.message
-                )
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // Keep monitoring alive after transient I/O or probe failures.
             }
-            delay(ServerStatusRefreshPolicy.liveLoopSeconds(settings.autoRefreshSeconds) * 1000L)
+            delay(sleepSeconds.coerceAtLeast(5L) * 1000L)
         }
     }
 

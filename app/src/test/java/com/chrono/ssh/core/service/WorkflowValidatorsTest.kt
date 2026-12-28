@@ -309,8 +309,8 @@ class WorkflowValidatorsTest {
         assertEquals(source.description, decoded.description)
         assertEquals(source.group, decoded.group)
         assertEquals(source.favorite, decoded.favorite)
-        assertEquals(source.confirmBeforeRun, decoded.confirmBeforeRun)
-        assertEquals(source.autoRun, decoded.autoRun)
+        assertTrue(decoded.confirmBeforeRun)
+        assertFalse(decoded.autoRun)
         assertTrue(decoded.createdAtEpochMillis > 0L)
         assertTrue(decoded.updatedAtEpochMillis > 0L)
     }

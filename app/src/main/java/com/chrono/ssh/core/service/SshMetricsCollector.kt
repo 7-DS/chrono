@@ -155,19 +155,29 @@ class SshMetricsCollector : MetricsCollector {
         val commandFailures = mutableListOf<String>()
 
         suspend fun execOptional(command: String, label: String): String {
-            return runCatching { withTimeoutOrNull(OPTIONAL_COMMAND_TIMEOUT_MS) { session.execOk(command, OPTIONAL_COMMAND_TIMEOUT_SECONDS) } }
-                .onSuccess { if (it == null) commandFailures += "$label timeout" }
-                .onFailure { commandFailures += label }
-                .getOrNull()
-                .orEmpty()
+            return try {
+                withTimeoutOrNull(OPTIONAL_COMMAND_TIMEOUT_MS) { session.execOk(command, OPTIONAL_COMMAND_TIMEOUT_SECONDS) }
+                    .also { if (it == null) commandFailures += "$label timeout" }
+                    .orEmpty()
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                commandFailures += label
+                ""
+            }
         }
 
         suspend fun execDiagnosticOptional(command: String, label: String): String {
-            return runCatching { withTimeoutOrNull(OPTIONAL_COMMAND_TIMEOUT_MS) { session.execDiagnostic(command, OPTIONAL_COMMAND_TIMEOUT_SECONDS) } }
-                .onSuccess { if (it == null) commandFailures += "$label timeout" }
-                .onFailure { commandFailures += label }
-                .getOrNull()
-                .orEmpty()
+            return try {
+                withTimeoutOrNull(OPTIONAL_COMMAND_TIMEOUT_MS) { session.execDiagnostic(command, OPTIONAL_COMMAND_TIMEOUT_SECONDS) }
+                    .also { if (it == null) commandFailures += "$label timeout" }
+                    .orEmpty()
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                commandFailures += label
+                ""
+            }
         }
 
         val netDev = execOptional("cat /proc/net/dev", "network interfaces")

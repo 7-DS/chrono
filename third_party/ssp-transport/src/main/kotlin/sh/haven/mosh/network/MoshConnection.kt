@@ -64,6 +64,7 @@ class MoshConnection(
 
     private class FragmentAssembly {
         var totalExpected: Int = -1
+        var totalBytes: Int = 0
         val fragments = mutableMapOf<Int, ByteArray>()
     }
 
@@ -179,7 +180,12 @@ class MoshConnection(
                 }
                 FragmentAssembly()
             }
-            assembly.fragments[fragmentNum] = fragPayload
+            val prev = assembly.fragments.put(fragmentNum, fragPayload)
+            assembly.totalBytes += fragPayload.size - (prev?.size ?: 0)
+            if (assembly.fragments.size > MAX_FRAGMENTS_PER_ASSEMBLY || assembly.totalBytes > MAX_DECOMPRESSED_BYTES) {
+                fragmentBuffer.remove(fragmentId)
+                continue
+            }
             if (isFinal) {
                 assembly.totalExpected = fragmentNum + 1
             }
@@ -276,6 +282,7 @@ class MoshConnection(
         const val MAX_FRAG_PAYLOAD = 1194
         const val RECV_BUF_SIZE = 2048
         const val MAX_PENDING_ASSEMBLIES = 16
+        const val MAX_FRAGMENTS_PER_ASSEMBLY = 4096
         const val MAX_DECOMPRESSED_BYTES = 4 * 1024 * 1024
     }
 }

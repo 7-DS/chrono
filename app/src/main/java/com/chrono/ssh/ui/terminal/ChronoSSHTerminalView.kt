@@ -343,7 +343,8 @@ class ChronoSSHTerminalView(context: Context) : View(context) {
         scroller.forceFinished(true)
         val cellWidthPx = scaledCellWidthPx()
         val cellHeightPx = scaledCellHeightPx()
-        val columns = max(MIN_TERMINAL_COLUMNS, width / cellWidthPx)
+        val contentWidth = (width - contentLeftPaddingPx - contentRightPaddingPx).coerceAtLeast(cellWidthPx)
+        val columns = max(MIN_TERMINAL_COLUMNS, contentWidth / cellWidthPx)
         val visibleRows = max(4, height / cellHeightPx)
         topRow = terminalSearchTopRowForOffset(
             transcript = current.copyTranscript(),
@@ -646,7 +647,13 @@ class ChronoSSHTerminalView(context: Context) : View(context) {
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
                 if (rejectStaleInput()) return true
                 val incoming = text?.toString().orEmpty()
-                if (incoming.length > 1 || incoming.any { it == '\n' || it == '\r' }) {
+                if (incoming == "\n" || incoming == "\r") {
+                    resetInputState()
+                    onInput(inputTransform("\r"))
+                    return true
+                }
+                val isSingleCodePoint = incoming.isNotEmpty() && incoming.codePointCount(0, incoming.length) == 1
+                if (!isSingleCodePoint && (incoming.any { it == '\n' || it == '\r' } || incoming.length > 32)) {
                     onBeforePaste()
                     resetInputState()
                     TerminalClipboardPolicy.pasteInput(incoming, bracketedPaste)?.let(onInput)
@@ -692,11 +699,15 @@ class ChronoSSHTerminalView(context: Context) : View(context) {
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
                 if (rejectStaleInput()) return true
+                val requestedDeletes = beforeLength.coerceAtLeast(1)
                 if (composingText.isNotEmpty()) {
-                    composingText = composingText.dropLast(beforeLength.coerceAtLeast(1))
+                    val dropped = minOf(requestedDeletes, composingText.length)
+                    composingText = composingText.dropLast(dropped)
+                    val remaining = requestedDeletes - dropped
+                    if (remaining > 0) onInput(inputTransform("\u007F".repeat(remaining)))
                     return true
                 }
-                onInput(inputTransform(""))
+                onInput(inputTransform("\u007F".repeat(requestedDeletes)))
                 return true
             }
 
@@ -815,12 +826,18 @@ class ChronoSSHTerminalView(context: Context) : View(context) {
     }
 
     private fun pointerCell(event: MotionEvent): Pair<Int, Int> {
+        val cellWidthPx = scaledCellWidthPx()
+        val cellHeightPx = scaledCellHeightPx()
+        val columns = max(MIN_TERMINAL_COLUMNS, (width - contentLeftPaddingPx - contentRightPaddingPx).coerceAtLeast(cellWidthPx) / cellWidthPx)
+        val visibleRows = max(4, height / cellHeightPx)
         return terminalViewportCellForPoint(
             x = event.x,
             y = event.y,
-            cellWidthPx = scaledCellWidthPx(),
-            cellHeightPx = scaledCellHeightPx(),
-            leftPaddingPx = contentLeftPaddingPx
+            cellWidthPx = cellWidthPx,
+            cellHeightPx = cellHeightPx,
+            leftPaddingPx = contentLeftPaddingPx,
+            maxColumns = columns,
+            maxRows = visibleRows
         )
     }
 
@@ -902,15 +919,17 @@ class ChronoSSHTerminalView(context: Context) : View(context) {
         val current = engine ?: return null
         val cellWidthPx = scaledCellWidthPx()
         val cellHeightPx = scaledCellHeightPx()
+        val columns = max(MIN_TERMINAL_COLUMNS, (width - contentLeftPaddingPx - contentRightPaddingPx).coerceAtLeast(cellWidthPx) / cellWidthPx)
+        val visibleRows = max(4, height / cellHeightPx)
         val (column, row) = terminalViewportCellForPoint(
             x = event.x,
             y = event.y,
             cellWidthPx = cellWidthPx,
             cellHeightPx = cellHeightPx,
-            leftPaddingPx = contentLeftPaddingPx
+            leftPaddingPx = contentLeftPaddingPx,
+            maxColumns = columns,
+            maxRows = visibleRows
         )
-        val columns = max(MIN_TERMINAL_COLUMNS, (width - contentLeftPaddingPx - contentRightPaddingPx).coerceAtLeast(cellWidthPx) / cellWidthPx)
-        val visibleRows = max(4, height / cellHeightPx)
         return terminalUrlAtViewportCell(
             transcript = current.copyTranscript(),
             columns = columns,
@@ -925,12 +944,18 @@ class ChronoSSHTerminalView(context: Context) : View(context) {
         val current = engine ?: return null
         val mouseTracking = current.withTerminalState { it.isMouseTrackingActive }
         if (!mouseTracking) return null
+        val cellWidthPx = scaledCellWidthPx()
+        val cellHeightPx = scaledCellHeightPx()
+        val columns = max(MIN_TERMINAL_COLUMNS, (width - contentLeftPaddingPx - contentRightPaddingPx).coerceAtLeast(cellWidthPx) / cellWidthPx)
+        val visibleRows = max(4, height / cellHeightPx)
         val (column, row) = terminalViewportCellForPoint(
             x = event.x,
             y = event.y,
-            cellWidthPx = scaledCellWidthPx(),
-            cellHeightPx = scaledCellHeightPx(),
-            leftPaddingPx = contentLeftPaddingPx
+            cellWidthPx = cellWidthPx,
+            cellHeightPx = cellHeightPx,
+            leftPaddingPx = contentLeftPaddingPx,
+            maxColumns = columns,
+            maxRows = visibleRows
         )
         current.withTerminalState { emulator ->
             emulator.sendMouseEvent(

@@ -26,7 +26,15 @@ class TerminalSessionForegroundService : Service() {
         )
         ensureChannel()
         val started = runCatching {
-            startForeground(NotificationId, notification(connectionCount.coerceAtLeast(1)))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NotificationId,
+                    notification(connectionCount.coerceAtLeast(1)),
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(NotificationId, notification(connectionCount.coerceAtLeast(1)))
+            }
         }.isSuccess
         if (!started || connectionCount <= 0) {
             stopSelf(startId)
@@ -40,7 +48,15 @@ class TerminalSessionForegroundService : Service() {
         if (connectionCount > 0) {
             ensureChannel()
             val started = runCatching {
-                startForeground(NotificationId, notification(connectionCount))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    startForeground(
+                        NotificationId,
+                        notification(connectionCount),
+                        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    )
+                } else {
+                    startForeground(NotificationId, notification(connectionCount))
+                }
             }.isSuccess
             if (!started) stopSelf()
         } else {

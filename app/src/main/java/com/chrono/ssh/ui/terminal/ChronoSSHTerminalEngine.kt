@@ -125,13 +125,17 @@ class ChronoSSHTerminalEngine(
         sendBytes(input.toByteArray(StandardCharsets.UTF_8))
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val ioLane = Dispatchers.IO.limitedParallelism(1)
+
     override fun sendBytes(input: ByteArray) {
         if (disposed) return
         val current = session ?: return
-        scope.launch {
+        val payload = input.copyOf()
+        scope.launch(ioLane) {
             runCatching {
                 if (session !== current || disposed) return@launch
-                current.writeTerminal(input.toString(StandardCharsets.UTF_8))
+                current.writeTerminal(payload.toString(StandardCharsets.UTF_8))
             }.onFailure { error ->
                 detachFailedSession(current, error)
                 onChanged()
@@ -150,16 +154,18 @@ class ChronoSSHTerminalEngine(
 
     override fun resize(columns: Int, rows: Int) {
         if (disposed) return
-        terminalColumns = columns.coerceAtLeast(4)
-        terminalRows = rows.coerceAtLeast(4)
+        val cols = columns.coerceAtLeast(4)
+        val rws = rows.coerceAtLeast(4)
+        terminalColumns = cols
+        terminalRows = rws
         synchronized(terminalLock) {
-            emulator.resize(terminalColumns, terminalRows, 1, 1)
+            emulator.resize(cols, rws, 1, 1)
         }
         val current = session ?: return
-        scope.launch {
+        scope.launch(ioLane) {
             runCatching {
                 if (session !== current || disposed) return@launch
-                current.resizeTerminal(terminalColumns, terminalRows)
+                current.resizeTerminal(cols, rws)
             }
                 .onFailure { error -> detachFailedSession(current, error) }
         }
@@ -168,16 +174,18 @@ class ChronoSSHTerminalEngine(
 
     fun resize(columns: Int, rows: Int, cellWidthPx: Int, cellHeightPx: Int) {
         if (disposed) return
-        terminalColumns = columns.coerceAtLeast(4)
-        terminalRows = rows.coerceAtLeast(4)
+        val cols = columns.coerceAtLeast(4)
+        val rws = rows.coerceAtLeast(4)
+        terminalColumns = cols
+        terminalRows = rws
         synchronized(terminalLock) {
-            emulator.resize(terminalColumns, terminalRows, cellWidthPx.coerceAtLeast(1), cellHeightPx.coerceAtLeast(1))
+            emulator.resize(cols, rws, cellWidthPx.coerceAtLeast(1), cellHeightPx.coerceAtLeast(1))
         }
         val current = session ?: return
-        scope.launch {
+        scope.launch(ioLane) {
             runCatching {
                 if (session !== current || disposed) return@launch
-                current.resizeTerminal(terminalColumns, terminalRows)
+                current.resizeTerminal(cols, rws)
             }
                 .onFailure { error -> detachFailedSession(current, error) }
         }
@@ -331,7 +339,13 @@ internal class TerminalOscHandler(
                     prefix.write(value)
                     when {
                         value in '0'.code..'9'.code -> {
-                            oscNumber = oscNumber * 10 + (value - '0'.code)
+                            if (prefix.size > 7) {
+                                output.write(prefix)
+                                prefix.reset()
+                                state = OscState.Passthrough
+                            } else {
+                                oscNumber = oscNumber * 10 + (value - '0'.code)
+                            }
                         }
                         value == ';'.code && oscNumber in HandledOsc -> {
                             prefix.reset()
@@ -358,12 +372,9 @@ internal class TerminalOscHandler(
                         }
                         value == ESC -> state = OscState.PayloadEscape
                         payload.size >= MaxPayloadBytes -> {
-                            output.write(prefix)
-                            output.write(payload)
-                            output.write(value)
                             prefix.reset()
                             payload.reset()
-                            state = OscState.Normal
+                            state = OscState.DiscardUntilTerminator
                         }
                         else -> payload.write(value)
                     }
@@ -373,14 +384,17 @@ internal class TerminalOscHandler(
                         dispatch()
                         state = OscState.Normal
                     } else {
-                        output.write(prefix)
-                        output.write(payload)
-                        output.write(ESC)
-                        output.write(value)
                         prefix.reset()
                         payload.reset()
-                        state = OscState.Normal
+                        state = OscState.DiscardUntilTerminator
                     }
+                }
+                OscState.DiscardUntilTerminator -> {
+                    if (value == BEL) state = OscState.Normal
+                    if (value == ESC) state = OscState.DiscardEscape
+                }
+                OscState.DiscardEscape -> {
+                    state = if (value == '\\'.code) OscState.Normal else OscState.DiscardUntilTerminator
                 }
                 OscState.Passthrough -> {
                     output.write(value)
@@ -413,7 +427,7 @@ internal class TerminalOscHandler(
 
     private fun dispatchClipboard(text: String) {
         val encoded = text.substringAfter(';', "")
-        if (encoded.isBlank()) return
+        if (encoded.isBlank() || encoded.trim() == "?") return
         val decoded = runCatching { Base64.getMimeDecoder().decode(encoded) }.getOrNull() ?: return
         onClipboardSet(String(decoded, StandardCharsets.UTF_8))
     }
@@ -424,6 +438,8 @@ internal class TerminalOscHandler(
         Number,
         Payload,
         PayloadEscape,
+        DiscardUntilTerminator,
+        DiscardEscape,
         Passthrough,
         PassthroughEscape
     }
@@ -461,9 +477,12 @@ private class ByteCollector(initialCapacity: Int = 256) {
     fun toStringUtf8(): String = String(buffer, 0, size, StandardCharsets.UTF_8)
 
     private fun ensure(required: Int) {
+        if (required < 0) throw OutOfMemoryError("ByteCollector capacity overflow")
         if (required <= buffer.size) return
-        var nextSize = buffer.size * 2
-        while (nextSize < required) nextSize *= 2
+        var nextSize = buffer.size
+        while (nextSize < required) {
+            nextSize = if (nextSize > (Int.MAX_VALUE / 2)) required else nextSize * 2
+        }
         buffer = buffer.copyOf(nextSize)
     }
 }

@@ -189,13 +189,14 @@ class MoshTransport(
                 val conn = connection ?: break
                 val instruction = try {
                     conn.receiveInstruction(RECV_TIMEOUT_MS).also { consecutiveErrors = 0 }
-                } catch (_: CancellationException) {
-                    throw CancellationException()
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     if (closed) break
                     consecutiveErrors += 1
                     logger.e(TAG, "Receive error ($consecutiveErrors): ${e.message}")
                     if (consecutiveErrors >= 10) {
+                        close()
                         onDisconnect?.invoke(false)
                         break
                     }
@@ -214,6 +215,7 @@ class MoshTransport(
         } catch (e: Exception) {
             if (!closed) {
                 logger.e(TAG, "Receive loop failed", e)
+                close()
                 onDisconnect?.invoke(false)
             }
         }

@@ -420,9 +420,18 @@ object WakeOnLanPolicy {
         return clean.hexBytesOrNull()?.joinToString(":") { "%02X".format(it) }
     }
 
+    private val ipv4Pattern = Regex("^((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)$")
+    private val hostLabelPattern = Regex("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+
     fun normalizeBroadcast(value: String): String? {
         val clean = value.trim().ifBlank { "255.255.255.255" }
-        return runCatching { InetAddress.getByName(clean).hostAddress }.getOrNull()
+        if (clean.length > 253) return null
+        if (ipv4Pattern.matches(clean)) return clean
+        val unbracketed = clean.removePrefix("[").removeSuffix("]")
+        if (unbracketed.contains(':') && unbracketed.all { it in "0123456789abcdefABCDEF:." }) {
+            return unbracketed
+        }
+        return clean.takeIf { hostLabelPattern.matches(it) }
     }
 
     fun normalizeSecureOn(value: String?): String? {
@@ -1925,20 +1934,18 @@ object AppLockCrashRecoveryPolicy {
         val ordered = crashes.sortedByDescending { it.atEpochMillis }
         val latest = ordered.firstOrNull() ?: return false
         val recentWindowMillis = 10L * 60L * 1000L
-        val recent = ordered.filter { nowEpochMillis - it.atEpochMillis <= recentWindowMillis }
+        val recent = ordered.filter { crash ->
+            val age = nowEpochMillis - crash.atEpochMillis
+            age in 0L..recentWindowMillis
+        }
         val lockNeedles = listOf(
-            "applock",
+            "applockscreen",
+            "applockcrash",
             "app lock",
             "pinlock",
             "pinlockpolicy",
-            "appLockPinHash".lowercase(),
-            "appLockPinSalt".lowercase(),
-            "pbkdf2withhmacsha256",
-            "pbekeyspec",
-            "illegal base64",
-            "invalidkeyspecexception",
-            "biometric",
-            "fingerprint",
+            "applockpinhash",
+            "applockpinsalt",
             "app-lock"
         )
         if (recent.any { crash ->
@@ -1952,7 +1959,6 @@ object AppLockCrashRecoveryPolicy {
                     signature.contains("androidx.compose.runtime.composerimpl.end")
             }
         ) return true
-        if (nowEpochMillis - latest.atEpochMillis > recentWindowMillis) return false
         return false
     }
 }

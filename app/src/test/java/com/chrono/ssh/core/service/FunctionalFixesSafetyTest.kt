@@ -227,4 +227,86 @@ class FunctionalFixesSafetyTest {
         val names = config.keyAlgorithms.map { it.name }
         assertTrue(names.indexOf("ssh-ed25519") in 0 until names.indexOf("ssh-rsa"))
     }
+
+    @Test
+    fun appLockCrashRecoveryIgnoresUnrelatedFingerprintAndFutureCrashes() {
+        val now = 10_000_000L
+        val sshHostKeyCrash = com.chrono.ssh.core.model.CrashLogEntry(
+            id = "ssh-1",
+            atEpochMillis = now - 5_000L,
+            threadName = "io",
+            throwableClass = "java.lang.IllegalStateException",
+            message = "Host key fingerprint mismatch",
+            stackTrace = "com.chrono.ssh.core.service.SshjTransport"
+        )
+        val badBase64Crash = sshHostKeyCrash.copy(
+            id = "b64-1",
+            message = "Illegal base64 character",
+            stackTrace = "com.chrono.ssh.core.service.HostShareQrCodec"
+        )
+        val futureLockCrash = sshHostKeyCrash.copy(
+            id = "fut-1",
+            atEpochMillis = now + 60_000L,
+            message = "AppLockScreen failed",
+            stackTrace = "com.chrono.ssh.ui.AppLockScreen"
+        )
+        assertFalse(AppLockCrashRecoveryPolicy.shouldDisableAppLockAfterCrash(listOf(sshHostKeyCrash), now))
+        assertFalse(AppLockCrashRecoveryPolicy.shouldDisableAppLockAfterCrash(listOf(badBase64Crash), now))
+        assertFalse(AppLockCrashRecoveryPolicy.shouldDisableAppLockAfterCrash(listOf(futureLockCrash), now))
+    }
+
+    @Test
+    fun snippetShareLinkForcesSafeConfirmationDefaults() {
+        val decoded = HostShareLinkCodec.decodeSnippet(
+            "chronossh://snippet?id=s1&name=Check&command=ls+-la&autoRun=true&confirm=false"
+        )
+        checkNotNull(decoded)
+        assertFalse(decoded.autoRun)
+        assertTrue(decoded.confirmBeforeRun)
+    }
+
+    @Test
+    fun wakeOnLanPolicyValidatesBroadcastSyntactically() {
+        assertEquals("255.255.255.255", WakeOnLanPolicy.normalizeBroadcast(""))
+        assertEquals("192.168.1.255", WakeOnLanPolicy.normalizeBroadcast("192.168.1.255"))
+        assertEquals("router.local", WakeOnLanPolicy.normalizeBroadcast("router.local"))
+        assertEquals(null, WakeOnLanPolicy.normalizeBroadcast("bad host with spaces!"))
+    }
+
+    @Test
+    fun tmuxEscapeBinQuotesLeadingDash() {
+        assertEquals("tmux", TmuxCommandBuilder.escapeBin("tmux"))
+        assertEquals("'-L'", TmuxCommandBuilder.escapeBin("-L"))
+    }
+
+    @Test
+    fun deleteTreeSafelyDoesNotFollowDirectorySymlink() {
+        val tempRoot = kotlin.io.path.createTempDirectory("chrono-symlink-del-").toFile()
+        try {
+            val outsideDir = java.io.File(tempRoot, "outside").apply { mkdirs() }
+            val outsideSentinel = java.io.File(outsideDir, "keep.txt").apply { writeText("safe") }
+            val treeDir = java.io.File(tempRoot, "tree").apply { mkdirs() }
+            val link = java.io.File(treeDir, "link")
+            java.nio.file.Files.createSymbolicLink(link.toPath(), outsideDir.toPath())
+
+            LocalProotRuntime.deleteTreeSafely(treeDir)
+
+            assertFalse(treeDir.exists())
+            assertTrue(outsideSentinel.exists())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun bootstrapToStringRedactsSecretsAndEndpointKeyNormalizes() {
+        val et = EtBootstrap(serverHost = "example.com", port = 2022, clientId = "id1", passkey = "super-secret-passkey")
+        assertFalse(et.toString().contains("super-secret-passkey"))
+        val mosh = MoshBootstrap(serverIp = "127.0.0.1", port = 60001, key = "ABCDEFGHIJKLMNOPQRSTUV")
+        assertFalse(mosh.toString().contains("ABCDEFGHIJKLMNOPQRSTUV"))
+        assertEquals(
+            com.chrono.ssh.core.data.openSshImportEndpointKey("example.com", 22, "admin"),
+            com.chrono.ssh.core.data.openSshImportEndpointKey("EXAMPLE.COM.", 22, "Admin")
+        )
+    }
 }

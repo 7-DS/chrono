@@ -1082,40 +1082,43 @@ class ChronoSSHRepository(private val context: Context) {
                 CredentialType.HardwareKey -> "Hardware key identity"
             }
         }
+        val nextId = existing?.id ?: stableCredentialId(cleanLabel)
+        requireUniqueCredentialLabel(cleanLabel, nextId, type)
+
+        val oldPayloadRef = existing?.encryptedPayloadRef?.takeIf { it.startsWith("secret-") }
+        var createdPayloadRef: String? = null
         val encryptedRef = if (secret.isNotBlank()) {
-            existing?.encryptedPayloadRef
-                ?.takeIf { it.startsWith("secret-") }
-                ?.let {
-                    try {
-                        secretStore.deleteSecret(it)
-                    } catch (_: Exception) {
-                    }
-                }
-            secretStore.storeSecret(cleanLabel, secret.toByteArray(Charsets.UTF_8))
+            val stored = secretStore.storeSecret(cleanLabel, secret.toByteArray(Charsets.UTF_8))
+            createdPayloadRef = stored
+            stored
         } else {
             existing?.encryptedPayloadRef ?: "pending"
         }
-        val nextPassphraseRef = when (
-            CredentialPassphrasePolicy.resolve(
-                isPrivateKey = type == CredentialType.PrivateKey,
-                existingPassphraseRef = existing?.passphraseRef,
-                passphrase = passphrase,
-                savePassphrase = savePassphrase
-            )
-        ) {
-            CredentialPassphraseAction.StoreNew -> {
-                existing?.passphraseRef?.deleteSecretQuietly()
-                secretStore.storeSecret("$cleanLabel passphrase", passphrase.toByteArray(Charsets.UTF_8))
+        val passphraseAction = CredentialPassphrasePolicy.resolve(
+            isPrivateKey = type == CredentialType.PrivateKey,
+            existingPassphraseRef = existing?.passphraseRef,
+            passphrase = passphrase,
+            savePassphrase = savePassphrase
+        )
+        val oldPassphraseRef = existing?.passphraseRef?.takeIf { it.startsWith("secret-") }
+        var createdPassphraseRef: String? = null
+        val nextPassphraseRef = try {
+            when (passphraseAction) {
+                CredentialPassphraseAction.StoreNew -> {
+                    val stored = secretStore.storeSecret("$cleanLabel passphrase", passphrase.toByteArray(Charsets.UTF_8))
+                    createdPassphraseRef = stored
+                    stored
+                }
+                CredentialPassphraseAction.KeepExisting -> existing?.passphraseRef
+                CredentialPassphraseAction.DeleteExisting -> null
+                CredentialPassphraseAction.None -> null
             }
-            CredentialPassphraseAction.KeepExisting -> existing?.passphraseRef
-            CredentialPassphraseAction.DeleteExisting -> {
-                existing?.passphraseRef?.deleteSecretQuietly()
-                null
-            }
-            CredentialPassphraseAction.None -> null
+        } catch (error: Exception) {
+            createdPayloadRef?.deleteSecretQuietly()
+            throw error
         }
         val credential = Credential(
-            id = existing?.id ?: stableCredentialId(cleanLabel),
+            id = nextId,
             label = cleanLabel,
             type = type,
             publicKeyPreview = previewFor(type, secret).ifBlank { existing?.publicKeyPreview },
@@ -1130,7 +1133,22 @@ class ChronoSSHRepository(private val context: Context) {
             favorite = existing?.favorite ?: false,
             importedAtEpochMillis = existing?.importedAtEpochMillis ?: 0L
         )
-        upsertCredential(credential)
+        try {
+            upsertCredential(credential)
+        } catch (error: Exception) {
+            createdPayloadRef?.deleteSecretQuietly()
+            createdPassphraseRef?.deleteSecretQuietly()
+            throw error
+        }
+        if (createdPayloadRef != null && oldPayloadRef != null && oldPayloadRef != createdPayloadRef) {
+            oldPayloadRef.deleteSecretQuietly()
+        }
+        if ((passphraseAction == CredentialPassphraseAction.StoreNew || passphraseAction == CredentialPassphraseAction.DeleteExisting) &&
+            oldPassphraseRef != null &&
+            oldPassphraseRef != createdPassphraseRef
+        ) {
+            oldPassphraseRef.deleteSecretQuietly()
+        }
         return credential
     }
 
@@ -2056,6 +2074,10 @@ class ChronoSSHRepository(private val context: Context) {
     }
 
     fun updateProbeResult(serverId: String, status: ServerStatus, latencyMs: Int?, message: String) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { updateProbeResult(serverId, status, latencyMs, message) }
+            return
+        }
         val current = snapshots[serverId] ?: seedSnapshot(serverId)
         val next = current.copy(
             status = status,
@@ -2074,6 +2096,10 @@ class ChronoSSHRepository(private val context: Context) {
     }
 
     fun markConnecting(serverId: String) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { markConnecting(serverId) }
+            return
+        }
         val current = snapshots[serverId] ?: seedSnapshot(serverId)
         snapshots[serverId] = current.copy(status = ServerStatus.Connecting, collectedAtEpochMillis = System.currentTimeMillis())
         appendEvent(serverId, ConnectionEventLevel.Info, "Opening TCP probe for ${serverLabel(serverId)}")
@@ -2393,7 +2419,8 @@ class ChronoSSHRepository(private val context: Context) {
             stagedSftpBookmarks.upsertByIdWithStats(sanitized.id, sanitized) { it.id }
         }
         mergeStats += mergeDecoded(sections["transfers"].orEmpty(), ::decodeTransfer) { record ->
-            stagedTransfers.upsertByIdWithStats(record.id, record) { it.id }
+            val normalized = TransferPersistencePolicy.normalizeLoaded(record)
+            stagedTransfers.upsertByIdWithStats(normalized.id, normalized) { it.id }
         }
         val referencePrune = BackupImportReferencePolicy.prune(
             servers = stagedServers,
@@ -3558,7 +3585,7 @@ internal fun openSshProxyJumpImportError(target: ServerProfile, jump: ServerProf
 }
 
 internal fun openSshImportEndpointKey(host: String, port: Int, username: String): String {
-    return "${host.trim().lowercase()}:$port:${username.trim()}"
+    return "${host.trim().trimEnd('.').lowercase()}:$port:${username.trim().lowercase()}"
 }
 
 internal fun uniqueOpenSshImportName(alias: String, usedNames: Set<String>): String {

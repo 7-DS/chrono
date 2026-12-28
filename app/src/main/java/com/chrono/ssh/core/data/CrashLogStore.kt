@@ -37,7 +37,17 @@ object CrashLogStore {
         synchronized(fileLock) {
             val next = (loadLocked(context) + entry).takeLast(MAX_LOGS)
             runCatching {
-                file(context).writeText(next.joinToString("\n", transform = CrashLogCodec::encode))
+                val target = file(context)
+                val parent = target.parentFile ?: context.filesDir
+                val temp = File(parent, "${target.name}.tmp-${UUID.randomUUID()}")
+                try {
+                    temp.writeText(next.joinToString("\n", transform = CrashLogCodec::encode))
+                    if (!temp.renameTo(target)) {
+                        target.writeText(next.joinToString("\n", transform = CrashLogCodec::encode))
+                    }
+                } finally {
+                    if (temp.exists()) temp.delete()
+                }
             }
         }
     }

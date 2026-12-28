@@ -224,6 +224,7 @@ class RdpSession(
             log("D", "Connecting to $host:$port (worker thread will handle handshake, socks=${socksProxy != null})")
             c.connect(host, port.toUShort(), socksProxy)
         } catch (e: UnsatisfiedLinkError) {
+            close()
             val msg = "RDP native library failed to load: ${e.message}"
             log("E", msg)
             val wrapped = RuntimeException(msg, e)
@@ -231,6 +232,7 @@ class RdpSession(
             onDisconnected?.invoke()
             throw wrapped
         } catch (e: Exception) {
+            close()
             log("E", "RDP connect dispatch failed: ${e.message}")
             onError?.invoke(e)
             onDisconnected?.invoke()
@@ -304,39 +306,48 @@ class RdpSession(
 
     fun sendKey(scancode: Int, pressed: Boolean) {
         if (closed) return
-        client?.sendKey(scancode.toUShort(), pressed)
+        runCatching { client?.sendKey(scancode.coerceIn(0, 0xFFFF).toUShort(), pressed) }
+            .onFailure { if (!closed) log("W", "sendKey failed: ${it.message}") }
     }
 
     fun sendUnicodeKey(codepoint: Int, pressed: Boolean) {
         if (closed) return
-        client?.sendUnicodeKey(codepoint.toUInt(), pressed)
+        runCatching { client?.sendUnicodeKey(codepoint.coerceAtLeast(0).toUInt(), pressed) }
+            .onFailure { if (!closed) log("W", "sendUnicodeKey failed: ${it.message}") }
     }
 
     fun sendMouseMove(x: Int, y: Int) {
         if (closed) return
-        client?.sendMouseMove(x.toUShort(), y.toUShort())
+        runCatching { client?.sendMouseMove(x.coerceIn(0, 0xFFFF).toUShort(), y.coerceIn(0, 0xFFFF).toUShort()) }
+            .onFailure { if (!closed) log("W", "sendMouseMove failed: ${it.message}") }
     }
 
     fun sendMouseButton(button: MouseButton, pressed: Boolean) {
         if (closed) return
-        client?.sendMouseButton(button, pressed)
+        runCatching { client?.sendMouseButton(button, pressed) }
+            .onFailure { if (!closed) log("W", "sendMouseButton failed: ${it.message}") }
     }
 
     fun sendMouseClick(x: Int, y: Int, button: MouseButton = MouseButton.LEFT) {
         if (closed) return
-        client?.sendMouseMove(x.toUShort(), y.toUShort())
-        client?.sendMouseButton(button, true)
-        client?.sendMouseButton(button, false)
+        runCatching {
+            val c = client ?: return@runCatching
+            c.sendMouseMove(x.coerceIn(0, 0xFFFF).toUShort(), y.coerceIn(0, 0xFFFF).toUShort())
+            c.sendMouseButton(button, true)
+            c.sendMouseButton(button, false)
+        }.onFailure { if (!closed) log("W", "sendMouseClick failed: ${it.message}") }
     }
 
     fun sendMouseWheel(vertical: Boolean, delta: Int) {
         if (closed) return
-        client?.sendMouseWheel(vertical, delta.toShort())
+        runCatching { client?.sendMouseWheel(vertical, delta.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()) }
+            .onFailure { if (!closed) log("W", "sendMouseWheel failed: ${it.message}") }
     }
 
     fun sendClipboardText(text: String) {
         if (closed) return
-        client?.sendClipboardText(text)
+        runCatching { client?.sendClipboardText(text) }
+            .onFailure { if (!closed) log("W", "sendClipboardText failed: ${it.message}") }
     }
 
     /** Drain captured verbose logs. Returns null if verbose logging was not enabled. */
@@ -362,6 +373,7 @@ class RdpSession(
         } catch (e: Exception) {
             log("E", "Error disconnecting RDP: ${e.message}")
         }
+        runCatching { c?.close() }
         lastCursor = null
         synchronized(this) {
             currentBitmap = null

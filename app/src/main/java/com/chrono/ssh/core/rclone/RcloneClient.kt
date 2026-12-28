@@ -281,7 +281,7 @@ class RcloneClient(context: Context) {
         val list = result.optJSONArray("list") ?: return DirectorySize(0, 0)
         var totalBytes = 0L
         for (i in 0 until list.length()) {
-            totalBytes += list.getJSONObject(i).optLong("Size", 0)
+            totalBytes += list.getJSONObject(i).optLong("Size", 0).coerceAtLeast(0L)
         }
         return DirectorySize(count = list.length().toLong(), bytes = totalBytes)
     }

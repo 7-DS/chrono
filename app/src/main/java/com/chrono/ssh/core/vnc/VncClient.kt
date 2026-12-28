@@ -9,6 +9,7 @@ import com.chrono.ssh.core.vnc.rendering.Framebuffer
 import java.io.BufferedInputStream
 import java.io.Closeable
 import java.io.EOFException
+import java.io.IOException
 import java.io.PushbackInputStream
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -65,9 +66,11 @@ class VncClient(private val config: VncConfig) : Closeable {
 
     /** Start with an existing socket. [host] is used for TLS SNI / certificate checks. */
     fun start(socket: Socket, host: String = socket.inetAddress?.hostAddress ?: "localhost") {
-        if (running) throw IllegalStateException("VNC client is already running")
-        stopping.set(false)
-        running = true
+        synchronized(this) {
+            if (running) throw IllegalStateException("VNC client is already running")
+            stopping.set(false)
+            running = true
+        }
 
         var sess: VncSession? = null
         try {
@@ -92,6 +95,10 @@ class VncClient(private val config: VncConfig) : Closeable {
             runCatching { (sess.socket ?: socket).soTimeout = 0 }
             Log.d(TAG, "Connected: ${sess.serverInit?.name} ${sess.serverInit?.framebufferWidth}x${sess.serverInit?.framebufferHeight}")
 
+            if (stopping.get() || !running) {
+                throw IOException("VNC client stopped during handshake")
+            }
+
             // Wrap the (now-final) input stream with a byte counter for the
             // bandwidth-suggestion feature (#107).
             val counter = CountingInputStream(sess.inputStream)
@@ -99,6 +106,10 @@ class VncClient(private val config: VncConfig) : Closeable {
             sess.bandwidthCounter = counter
 
             val fb = Framebuffer(sess)
+            if (stopping.get() || !running) {
+                fb.close()
+                throw IOException("VNC client stopped during setup")
+            }
             framebuffer = fb
 
             startServerEventLoop(sess, fb)
@@ -147,20 +158,28 @@ class VncClient(private val config: VncConfig) : Closeable {
      * Call from a background thread (sleeps between keystrokes for server pacing).
      */
     fun typeText(text: String) {
-        for (ch in text) {
+        var i = 0
+        while (i < text.length) {
             if (!running) return
             val sess = session ?: return
-            val (keySym, needsShift) = charToKeyEvent(ch)
+            val cp = text.codePointAt(i)
+            i += Character.charCount(cp)
+            val (keySym, needsShift) = codePointToKeyEvent(cp)
             if (needsShift) {
                 sess.sendKeyEvent(SHIFT_L, true)
-                if (sleep(10)) return
-            }
-            sess.sendKeyEvent(keySym, true)
-            if (sleep(5)) return
-            sess.sendKeyEvent(keySym, false)
-            if (needsShift) {
+                try {
+                    if (sleep(10)) return
+                    sess.sendKeyEvent(keySym, true)
+                    if (sleep(5)) return
+                    sess.sendKeyEvent(keySym, false)
+                    sleep(5)
+                } finally {
+                    sess.sendKeyEvent(SHIFT_L, false)
+                }
+            } else {
+                sess.sendKeyEvent(keySym, true)
                 if (sleep(5)) return
-                sess.sendKeyEvent(SHIFT_L, false)
+                sess.sendKeyEvent(keySym, false)
             }
             if (sleep(15)) return
         }
@@ -176,18 +195,19 @@ class VncClient(private val config: VncConfig) : Closeable {
         session?.sendClientCutText(text)
     }
 
-    private fun charToKeyEvent(ch: Char): Pair<Int, Boolean> = when (ch) {
-        '\n', '\r' -> RETURN to false
-        '\t' -> TAB to false
-        '\b' -> BACKSPACE to false
-        ' ' -> 0x20 to false
-        in 'a'..'z' -> ch.code to false
-        in 'A'..'Z' -> ch.code to true
-        in '0'..'9' -> ch.code to false
-        '-', '=', '[', ']', '\\', ';', '\'', ',', '.', '/', '`' -> ch.code to false
-        '!', '@', '#', '$', '%', '^', '&', '*', '(', ')',
-        '_', '+', '{', '}', '|', ':', '"', '<', '>', '?', '~' -> ch.code to true
-        else -> ch.code to false
+    private fun codePointToKeyEvent(cp: Int): Pair<Int, Boolean> = when {
+        cp == '\n'.code || cp == '\r'.code -> RETURN to false
+        cp == '\t'.code -> TAB to false
+        cp == '\b'.code -> BACKSPACE to false
+        cp == ' '.code -> 0x20 to false
+        cp in 'a'.code..'z'.code -> cp to false
+        cp in 'A'.code..'Z'.code -> cp to true
+        cp in '0'.code..'9'.code -> cp to false
+        cp in intArrayOf('-'.code, '='.code, '['.code, ']'.code, '\\'.code, ';'.code, '\''.code, ','.code, '.'.code, '/'.code, '`'.code) -> cp to false
+        cp in intArrayOf('!'.code, '@'.code, '#'.code, '$'.code, '%'.code, '^'.code, '&'.code, '*'.code, '('.code, ')'.code,
+            '_'.code, '+'.code, '{'.code, '}'.code, '|'.code, ':'.code, '"'.code, '<'.code, '>'.code, '?'.code, '~'.code) -> cp to true
+        cp > 0xFF -> (0x01000000 or cp) to false
+        else -> cp to false
     }
 
     private companion object {

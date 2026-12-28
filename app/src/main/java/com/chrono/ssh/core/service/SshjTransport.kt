@@ -91,11 +91,19 @@ private fun readSshjCommandResult(command: String, cmd: Session.Command, timeout
         start()
     }
     return try {
-        cmd.join(timeoutSeconds, TimeUnit.SECONDS)
-        val joined = runCatching {
-            stdoutThread.join(timeoutSeconds.coerceAtLeast(1L) * 1_000L)
-            stderrThread.join(timeoutSeconds.coerceAtLeast(1L) * 1_000L)
-        }.isSuccess
+        val totalTimeoutMs = timeoutSeconds.coerceAtLeast(1L) * 1_000L
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(totalTimeoutMs)
+        cmd.join(timeoutSeconds.coerceAtLeast(1L), TimeUnit.SECONDS)
+        val joined = try {
+            val stdoutRemainMs = ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
+            stdoutThread.join(stdoutRemainMs)
+            val stderrRemainMs = ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
+            stderrThread.join(stderrRemainMs)
+            true
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
         if (!joined || stdoutThread.isAlive || stderrThread.isAlive) {
             runCatching { cmd.close() }
             runCatching { stdoutThread.join(300) }
@@ -353,12 +361,13 @@ class SshjTransport(
             val parameters = Parameters(rule.localHost, boundPort, rule.remoteHost, rule.remotePort)
             val forwarder = active.client.newLocalPortForwarder(parameters, socket)
             val activeConnection = active
+            lateinit var runningForward: RunningForward
             val worker = Thread({
                 val listenError = runCatching { forwarder.listen() }.exceptionOrNull()
                 runCatching { socket.close() }
                 activeConnection.close()
-                val removed = forwards.remove(rule.id)
-                if (removed != null) {
+                val removed = forwards.remove(rule.id, runningForward)
+                if (removed) {
                     val status = if (listenError == null) {
                         ForwardRuntimePolicy.stopped(rule)
                     } else {
@@ -372,7 +381,7 @@ class SshjTransport(
             }, "chrono-forward-${rule.id}").apply {
                 isDaemon = true
             }
-            forwards[rule.id] = RunningForward(
+            runningForward = RunningForward(
                 connection = active,
                 socket = socket,
                 localForwarder = forwarder,
@@ -380,6 +389,7 @@ class SshjTransport(
                 remoteForward = null,
                 worker = worker
             )
+            forwards[rule.id] = runningForward
             worker.start()
             ForwardRuntimePolicy.running(
                 rule,
@@ -416,6 +426,7 @@ class SshjTransport(
                 SocketForwardingConnectListener(InetSocketAddress(rule.localHost, rule.localPort))
             )
             val activeConnection = active
+            lateinit var runningForward: RunningForward
             val worker = Thread({
                 while (!Thread.currentThread().isInterrupted && activeConnection.client.isConnected) {
                     try {
@@ -425,14 +436,14 @@ class SshjTransport(
                     }
                 }
                 activeConnection.close()
-                val removed = forwards.remove(rule.id)
-                if (removed != null) {
+                val removed = forwards.remove(rule.id, runningForward)
+                if (removed) {
                     onClosed(ForwardRuntimePolicy.stopped(rule))
                 }
             }, "chrono-remote-forward-${rule.id}").apply {
                 isDaemon = true
             }
-            forwards[rule.id] = RunningForward(
+            runningForward = RunningForward(
                 connection = active,
                 socket = null,
                 localForwarder = null,
@@ -440,6 +451,7 @@ class SshjTransport(
                 remoteForward = bound,
                 worker = worker
             )
+            forwards[rule.id] = runningForward
             worker.start()
             ForwardRuntimePolicy.running(
                 rule,
@@ -478,6 +490,7 @@ class SshjTransport(
             val socksExecutor = Executors.newFixedThreadPool(16) { runnable ->
                 Thread(runnable, "chrono-socks-${rule.id}").apply { isDaemon = true }
             }
+            lateinit var runningForward: RunningForward
             val worker = Thread({
                 val listenError = runCatching {
                     while (!socket.isClosed) {
@@ -492,8 +505,8 @@ class SshjTransport(
                 socksExecutor.shutdownNow()
                 runCatching { socket.close() }
                 activeConnection.close()
-                val removed = forwards.remove(rule.id)
-                if (removed != null) {
+                val removed = forwards.remove(rule.id, runningForward)
+                if (removed) {
                     val status = if (listenError == null) {
                         ForwardRuntimePolicy.stopped(rule)
                     } else {
@@ -504,7 +517,7 @@ class SshjTransport(
             }, "chrono-socks-listener-${rule.id}").apply {
                 isDaemon = true
             }
-            forwards[rule.id] = RunningForward(
+            runningForward = RunningForward(
                 connection = active,
                 socket = socket,
                 localForwarder = null,
@@ -512,6 +525,7 @@ class SshjTransport(
                 remoteForward = null,
                 worker = worker
             )
+            forwards[rule.id] = runningForward
             worker.start()
             ForwardRuntimePolicy.running(
                 rule,
@@ -975,7 +989,7 @@ class SshjTransport(
             connection.close()
         }
 
-        override suspend fun close(): Unit = withContext(Dispatchers.IO) {
+        override suspend fun close(): Unit = withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
             closeTransportResources()
             scope.cancel()
             Unit
@@ -1007,7 +1021,7 @@ class SshjTransport(
 
         override fun setTerminalOutputSink(onData: (ByteArray) -> Unit) = Unit
 
-        override suspend fun close(): Unit = withContext(Dispatchers.IO) {
+        override suspend fun close(): Unit = withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
             connection.close()
             Unit
         }
@@ -1064,7 +1078,7 @@ class SshjTransport(
             val safeName = SftpPathResolver.leafName(localDisplayName.ifBlank { remotePath })
                 .replace(Regex("[\\\\/:*?\"<>|]"), "_")
             val target = File(downloadDir, "${System.currentTimeMillis()}-$safeName")
-            runCatching {
+            try {
                 requireConnected()
                 val source = normalizeRemotePath(remotePath)
                 val totalBytes = runCatching { sftp.size(source) }.getOrDefault(0L)
@@ -1083,7 +1097,11 @@ class SshjTransport(
                     }
                 }
                 onProgress(1f)
-            }.getOrElse { error ->
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                runCatching { target.delete() }
+                throw error
+            } catch (error: Exception) {
+                runCatching { target.delete() }
                 throw IllegalStateException(SftpErrorMapper.message("download", remotePath, error), error)
             }
             TransferHandle("download-${remotePath.hashCode()}-${System.currentTimeMillis()}", target.name, 1f, TransferState.Complete, target.absolutePath)
@@ -1225,7 +1243,7 @@ class SshjTransport(
             }
         }
 
-        override suspend fun close(): Unit = withContext(Dispatchers.IO) {
+        override suspend fun close(): Unit = withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
             runCatching { sftp.close() }
             connection.close()
             Unit
@@ -1403,7 +1421,7 @@ class SshjTransport(
             }
         }
 
-        override suspend fun close(): Unit = withContext(Dispatchers.IO) {
+        override suspend fun close(): Unit = withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
             connection.close()
             Unit
         }
@@ -1467,8 +1485,13 @@ class SshjTransport(
         loadErrors: MutableList<String>
     ): net.schmizz.sshj.userauth.keyprovider.KeyProvider? {
         val keyDir = File(appContext.cacheDir, "ssh-keys").apply { mkdirs() }
-        val keyFile = File.createTempFile("chrono-${credential.id.take(12)}-", ".key", keyDir)
+        val safePrefix = credential.id.replace(Regex("[^A-Za-z0-9._-]"), "_").take(12).ifBlank { "key" }
+        val keyFile = File.createTempFile("chrono-$safePrefix-", ".key", keyDir)
         return try {
+            keyFile.setReadable(false, false)
+            keyFile.setWritable(false, false)
+            keyFile.setReadable(true, true)
+            keyFile.setWritable(true, true)
             keyFile.writeText(secret, Charsets.UTF_8)
             tempKeyFiles += keyFile
             client.loadKeys(keyFile.absolutePath, StaticPasswordFinder(passphrase.orEmpty()))

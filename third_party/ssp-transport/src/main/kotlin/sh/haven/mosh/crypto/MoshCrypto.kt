@@ -28,8 +28,12 @@ class MoshCrypto(keyBase64: String) {
             else -> keyBase64
         }
         val keyBytes = java.util.Base64.getDecoder().decode(padded)
-        require(keyBytes.size == KEY_LEN) { "Key must be $KEY_LEN bytes, got ${keyBytes.size}" }
-        keyParam = KeyParameter(keyBytes)
+        try {
+            require(keyBytes.size == KEY_LEN) { "Key must be $KEY_LEN bytes, got ${keyBytes.size}" }
+            keyParam = KeyParameter(keyBytes)
+        } finally {
+            keyBytes.fill(0)
+        }
     }
 
     /**

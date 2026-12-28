@@ -8,7 +8,7 @@ object TmuxCommandBuilder {
     fun escapeArg(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
     internal fun escapeBin(bin: String): String =
-        if (bin.isNotBlank() && bin.matches(Regex("[A-Za-z0-9._/+:-]+"))) bin else escapeArg(bin)
+        if (bin.isNotBlank() && !bin.startsWith("-") && bin.matches(Regex("[A-Za-z0-9._/+:-]+"))) bin else escapeArg(bin)
 
     private fun exactTarget(sessionName: String, windowIndex: Int? = null): String {
         val target = windowIndex?.let { "$sessionName:$it" } ?: sessionName

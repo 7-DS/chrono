@@ -103,7 +103,12 @@ internal class RcloneFileShareClient private constructor(
     override suspend fun download(remotePath: String, localDisplayName: String, onProgress: (Float) -> Unit): TransferHandle =
         withContext(Dispatchers.IO) {
             val targetFile = File(downloadDir, safeName(localDisplayName.ifBlank { remotePath }))
-            targetFile.outputStream().use { output -> downloadTo(remotePath, targetFile.name, output, onProgress) }
+            try {
+                targetFile.outputStream().use { output -> downloadTo(remotePath, targetFile.name, output, onProgress) }
+            } catch (error: Throwable) {
+                runCatching { targetFile.delete() }
+                throw error
+            }
             TransferHandle("rclone-download-${remotePath.hashCode()}-${System.currentTimeMillis()}", targetFile.name, 1f, TransferState.Complete, targetFile.absolutePath)
         }
 
@@ -220,37 +225,47 @@ internal class RcloneFileShareClient private constructor(
         val jobId = copyFileAsync(srcRemote, srcPath, dstRemote, dstPath, transferOptions)
         val deadlineNanos = System.nanoTime() + 30L * 60L * 1_000_000_000L
         var consecutiveStatusErrors = 0
-        while (true) {
-            if (System.nanoTime() > deadlineNanos) {
-                throw SshFailure.Network("rclone copy timed out.")
-            }
-            val stats = runCatching { getStats() }.getOrNull()
-            val status = try {
-                getJobStatus(jobId).also { consecutiveStatusErrors = 0 }
-            } catch (error: kotlinx.coroutines.CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                consecutiveStatusErrors += 1
-                if (consecutiveStatusErrors >= 5) {
-                    throw SshFailure.Network("rclone job status polling failed: ${error.message.orEmpty()}", error)
+        var finished = false
+        try {
+            while (true) {
+                if (System.nanoTime() - deadlineNanos > 0L) {
+                    throw SshFailure.Network("rclone copy timed out.")
+                }
+                val stats = runCatching { getStats() }.getOrNull()
+                val status = try {
+                    getJobStatus(jobId).also { consecutiveStatusErrors = 0 }
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    consecutiveStatusErrors += 1
+                    if (consecutiveStatusErrors >= 5) {
+                        throw SshFailure.Network("rclone job status polling failed: ${error.message.orEmpty()}", error)
+                    }
+                    delay(250L)
+                    continue
+                }
+                onProgress(
+                    when {
+                        status.finished && status.success -> 1f
+                        stats != null -> RcloneTransferProgressPolicy.progress(stats).coerceIn(0f, 0.99f)
+                        else -> 0f
+                    }
+                )
+                if (status.finished) {
+                    finished = true
+                    if (!status.success) {
+                        throw SshFailure.Network(status.error ?: stats?.lastError?.takeIf { it.isNotBlank() } ?: "rclone copy failed.")
+                    }
+                    return
                 }
                 delay(250L)
-                continue
             }
-            onProgress(
-                when {
-                    status.finished && status.success -> 1f
-                    stats != null -> RcloneTransferProgressPolicy.progress(stats).coerceIn(0f, 0.99f)
-                    else -> 0f
+        } finally {
+            if (!finished) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    runCatching { cancelJob(jobId) }
                 }
-            )
-            if (status.finished) {
-                if (!status.success) {
-                    throw SshFailure.Network(status.error ?: stats?.lastError?.takeIf { it.isNotBlank() } ?: "rclone copy failed.")
-                }
-                return
             }
-            delay(250L)
         }
     }
 
