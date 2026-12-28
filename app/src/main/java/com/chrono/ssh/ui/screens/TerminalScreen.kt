@@ -174,7 +174,7 @@ class TerminalWorkspaceState(
     var pendingHostKey by mutableStateOf<HostKeyPrompt?>(null)
     var pendingPassphraseDecision by mutableStateOf<HostKeyDecision?>(null)
     var oneTimePassphrase by mutableStateOf("")
-    var startedAtEpochMillis by mutableStateOf(System.currentTimeMillis())
+    var startedAtEpochMillis by androidx.compose.runtime.mutableLongStateOf(System.currentTimeMillis())
     var tmuxPickerOpen by mutableStateOf(false)
     var tmuxScanInProgress by mutableStateOf(false)
     var tmuxSessions by mutableStateOf<List<TmuxSessionInfo>>(emptyList())

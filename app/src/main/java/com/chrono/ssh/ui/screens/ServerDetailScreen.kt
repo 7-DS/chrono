@@ -2440,6 +2440,21 @@ private fun CpuLoadChart(snapshot: MetricSnapshot, metricHistory: List<MetricSna
     val line5 = series.load5
     val line15 = series.load15
     val maxValue = niceLoadMax((line1 + line5 + line15).maxOrNull() ?: 0.6f, snapshot.cpu.cores)
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val yAxisPaint = remember(density) {
+        android.graphics.Paint().apply {
+            color = android.graphics.Color.rgb(125, 126, 132)
+            textSize = with(density) { 14.sp.toPx() }
+            isAntiAlias = true
+        }
+    }
+    val xAxisPaint = remember(density) {
+        android.graphics.Paint().apply {
+            color = android.graphics.Color.rgb(125, 126, 132)
+            textSize = with(density) { 13.sp.toPx() }
+            isAntiAlias = true
+        }
+    }
     Canvas(
         modifier = Modifier
             .fillMaxWidth()
@@ -2469,11 +2484,7 @@ private fun CpuLoadChart(snapshot: MetricSnapshot, metricHistory: List<MetricSna
                 value.loadAxisLabel(),
                 right + 12.dp.toPx(),
                 top + chartHeight * index / 3f + 7.dp.toPx(),
-                android.graphics.Paint().apply {
-                    color = android.graphics.Color.rgb(125, 126, 132)
-                    textSize = 14.sp.toPx()
-                    isAntiAlias = true
-                }
+                yAxisPaint
             )
         }
         series.axisLabels.forEachIndexed { index, label ->
@@ -2481,11 +2492,7 @@ private fun CpuLoadChart(snapshot: MetricSnapshot, metricHistory: List<MetricSna
                 label,
                 left + right * (index + 0.65f) / 4f,
                 size.height - 2.dp.toPx(),
-                android.graphics.Paint().apply {
-                    color = android.graphics.Color.rgb(125, 126, 132)
-                    textSize = 13.sp.toPx()
-                    isAntiAlias = true
-                }
+                xAxisPaint
             )
         }
     }

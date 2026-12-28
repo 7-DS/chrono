@@ -209,8 +209,20 @@ object VnStatParser {
 
     private fun extractArrayAt(json: String, start: Int): String? {
         var depth = 0
+        var inString = false
+        var escaped = false
         for (index in start until json.length) {
-            when (json[index]) {
+            val ch = json[index]
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    ch == '\\' -> escaped = true
+                    ch == '"' -> inString = false
+                }
+                continue
+            }
+            when (ch) {
+                '"' -> inString = true
                 '[' -> depth += 1
                 ']' -> {
                     depth -= 1
@@ -232,14 +244,25 @@ object VnStatParser {
         val objects = mutableListOf<String>()
         var depth = 0
         var start = -1
+        var inString = false
+        var escaped = false
         array.forEachIndexed { index, char ->
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    char == '\\' -> escaped = true
+                    char == '"' -> inString = false
+                }
+                return@forEachIndexed
+            }
             when (char) {
+                '"' -> inString = true
                 '{' -> {
                     if (depth == 0) start = index
                     depth += 1
                 }
                 '}' -> {
-                    depth -= 1
+                    if (depth > 0) depth -= 1
                     if (depth == 0 && start >= 0) {
                         objects += array.substring(start, index + 1)
                         start = -1
@@ -284,7 +307,8 @@ object VnStatParser {
 
     private fun String.firstNumber(key: String): Long {
         val match = Regex("\"$key\"\\s*:\\s*\"?(\\d+(?:\\.\\d+)?)\"?").find(this) ?: return 0L
-        return match.groupValues.getOrNull(1)?.toDoubleOrNull()?.toLong() ?: 0L
+        val raw = match.groupValues.getOrNull(1) ?: return 0L
+        return raw.toLongOrNull() ?: raw.toDoubleOrNull()?.toLong() ?: 0L
     }
 
     private fun String.nestedTrafficNumber(key: String, vararg nestedKeys: String): Long {
@@ -344,8 +368,20 @@ object VnStatParser {
 
     private fun extractObjectAt(json: String, start: Int): String? {
         var depth = 0
+        var inString = false
+        var escaped = false
         for (index in start until json.length) {
-            when (json[index]) {
+            val ch = json[index]
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    ch == '\\' -> escaped = true
+                    ch == '"' -> inString = false
+                }
+                continue
+            }
+            when (ch) {
+                '"' -> inString = true
                 '{' -> depth += 1
                 '}' -> {
                     depth -= 1

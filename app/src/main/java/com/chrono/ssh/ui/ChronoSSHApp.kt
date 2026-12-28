@@ -52,6 +52,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -213,7 +214,7 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
 }
 
 private fun biometricUnlockAvailable(context: Context): Boolean {
-    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+    return if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
         @Suppress("DEPRECATION")
         val manager = context.getSystemService(FingerprintManager::class.java)
         @Suppress("DEPRECATION")
@@ -272,7 +273,6 @@ internal fun notificationPermissionPromptVisible(activeConnectionCount: Int, not
 }
 
 internal fun backgroundUsageAlreadyAllowed(context: Context): Boolean {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
     val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
     return powerManager.isIgnoringBatteryOptimizations(context.packageName)
 }
@@ -531,9 +531,9 @@ fun ChronoSSHApp(
     var autoConnectRequestId by remember { mutableStateOf<String?>(null) }
     var vaultCredentialToOpen by remember { mutableStateOf<String?>(null) }
     var vaultInitialSection by remember { mutableStateOf<String?>(null) }
-    var vaultInitialSectionRequestKey by remember { mutableStateOf(0) }
+    var vaultInitialSectionRequestKey by remember { mutableIntStateOf(0) }
     var vaultForwardServerId by remember { mutableStateOf<String?>(null) }
-    var vaultForwardDraftRequestKey by remember { mutableStateOf(0) }
+    var vaultForwardDraftRequestKey by remember { mutableIntStateOf(0) }
     var filesServerId by remember { mutableStateOf<String?>(null) }
     var sftpBrowserServerId by remember { mutableStateOf<String?>(null) }
     var selectedSftpWorkspaceKey by remember { mutableStateOf<String?>(null) }
@@ -2419,14 +2419,14 @@ private fun BottomTabs(
         )
         Box(
             modifier = Modifier
-                .offset(x = indicatorX, y = 4.dp)
+                .offset { androidx.compose.ui.unit.IntOffset(indicatorX.roundToPx(), 4.dp.roundToPx()) }
                 .size(width = indicatorWidth, height = 31.dp)
                 .clip(RoundedCornerShape(18.dp))
                 .background(DeckColors.Surface.copy(alpha = 0.68f))
         )
         Box(
             modifier = Modifier
-                .offset(x = underlineX, y = 55.dp)
+                .offset { androidx.compose.ui.unit.IntOffset(underlineX.roundToPx(), 55.dp.roundToPx()) }
                 .size(width = underlineWidth, height = 2.dp)
                 .clip(RoundedCornerShape(2.dp))
                 .background(DeckColors.PrimaryText.copy(alpha = 0.72f))

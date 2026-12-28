@@ -147,4 +147,84 @@ class FunctionalFixesSafetyTest {
         assertFalse(redacted.contains("k2.key"))
         assertTrue(redacted.contains("<temporary-key-file>"))
     }
+
+    @Test
+    fun dfParserPreservesSpacesInMountPoints() {
+        val output = """
+            Filesystem     Type  1024-blocks    Used Available Capacity Mounted on
+            /dev/sdb1      ext4   104857600  10485760  94371840      10% /media/My Drive
+        """.trimIndent()
+        val parsed = com.chrono.ssh.core.metrics.LinuxMetricParsers.parseDfFilesystems(output)
+        assertEquals(1, parsed.size)
+        assertEquals("/media/My Drive", parsed.first().mountPoint)
+    }
+
+    @Test
+    fun smartParserReturnsNullHealthWhenStatusAbsent() {
+        val json = """
+            {
+              "device": {"name": "/dev/sda"},
+              "model_name": "Samsung SSD",
+              "ata_smart_attributes": {"table": [{"name": "Power_On_Hours", "raw": {"string": "1234"}}]}
+            }
+        """.trimIndent()
+        val parsed = com.chrono.ssh.core.metrics.LinuxMetricParsers.parseSmartDisks(json)
+        assertEquals(1, parsed.size)
+        assertEquals(null, parsed.first().healthy)
+    }
+
+    @Test
+    fun vnStatParserHandlesBracesInStringsAndLargeLongCounters() {
+        val exactBytes = 9_007_199_254_740_993L // > 2^53 (would lose precision via Double)
+        val json = """
+            {
+              "interfaces": [
+                {
+                  "name": "eth0",
+                  "description": "ignored { [ ] } braces",
+                  "traffic": {
+                    "day": [
+                      {"date": {"year": 2026, "month": 12, "day": 28}, "rx": $exactBytes, "tx": 42}
+                    ]
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val usage = VnStatParser.parse(json)
+        assertEquals(exactBytes, usage?.day?.receivedBytes)
+        assertEquals(42L, usage?.day?.transmittedBytes)
+        assertEquals(exactBytes + 42L, usage?.day?.totalBytes)
+    }
+
+    @Test
+    fun sshKeyGeneratorProducesValidKeysAfterBufferZeroing() {
+        val ed = SshKeyGenerator.ed25519("test@host")
+        assertTrue(ed.privateKeyPem.startsWith("-----BEGIN OPENSSH PRIVATE KEY-----"))
+        assertTrue(ed.authorizedPublicKey.startsWith("ssh-ed25519 "))
+        val rsa = SshKeyGenerator.rsa("test@host", bits = 2048)
+        assertTrue(rsa.privateKeyPem.startsWith("-----BEGIN OPENSSH PRIVATE KEY-----"))
+        assertTrue(rsa.authorizedPublicKey.startsWith("ssh-rsa "))
+    }
+
+    @Test
+    fun terminalViewportCellClampsToUpperBounds() {
+        val cell = com.chrono.ssh.ui.terminal.terminalViewportCellForPoint(
+            x = 10_000f,
+            y = 10_000f,
+            cellWidthPx = 10,
+            cellHeightPx = 20,
+            maxColumns = 80,
+            maxRows = 24
+        )
+        assertEquals(79 to 23, cell)
+    }
+
+    @Test
+    fun androidSshjCompatPrioritizesEd25519AheadOfLegacyRsa() {
+        val config = net.schmizz.sshj.DefaultConfig()
+        AndroidSshjCompat.prepare(config)
+        val names = config.keyAlgorithms.map { it.name }
+        assertTrue(names.indexOf("ssh-ed25519") in 0 until names.indexOf("ssh-rsa"))
+    }
 }

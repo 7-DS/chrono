@@ -232,11 +232,11 @@ internal object AndroidSshjCompat {
     private fun androidHostKeyPriority(name: String): Int {
         val lower = name.lowercase()
         return when {
-            lower == "rsa-sha2-512" -> 0
-            lower == "rsa-sha2-256" -> 1
-            lower.contains("rsa") -> 2
+            lower.contains("ed25519") || lower.contains("eddsa") -> 0
+            lower == "rsa-sha2-512" -> 1
+            lower == "rsa-sha2-256" -> 2
             lower.contains("ecdsa") -> 3
-            lower.contains("ed25519") || lower.contains("eddsa") -> 4
+            lower.contains("rsa") -> 4
             else -> 5
         }
     }

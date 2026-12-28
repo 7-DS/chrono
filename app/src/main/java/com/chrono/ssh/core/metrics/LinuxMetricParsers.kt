@@ -279,7 +279,7 @@ object LinuxMetricParsers {
                 val usedKb = parts[3].toLongOrNull() ?: return@mapNotNull null
                 val sourcePath = parts[0]
                 val filesystem = parts[1]
-                val mountPoint = parts.last()
+                val mountPoint = parts.drop(6).joinToString(" ")
                 if (totalKb <= 0 || mountPoint.isBlank()) return@mapNotNull null
                 if (!shouldShowFilesystem(sourcePath, filesystem, mountPoint)) return@mapNotNull null
                 FilesystemMetric(
@@ -545,7 +545,7 @@ object LinuxMetricParsers {
             if ("pass" in status || "ok" in status || "healthy" in status) return true
         }
         if (Regex(""""when_failed"\s*:\s*"(?!never"|")([^"]+)"""", RegexOption.IGNORE_CASE).containsMatchIn(attributes)) return false
-        return attributes.takeIf { it.isNotBlank() }?.let { true }
+        return null
     }
 
     private fun parseSmartSelfTestStatus(block: String): String? {

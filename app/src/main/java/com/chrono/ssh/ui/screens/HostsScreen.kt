@@ -470,7 +470,7 @@ fun SftpBrowserScreen(
     sftpShowHiddenByDefault: Boolean = false,
     sshTransport: SshTransport
 ) {
-    var backRequestSerial by remember { mutableStateOf(0) }
+    var backRequestSerial by remember { mutableIntStateOf(0) }
     Column(
         modifier = Modifier
             .fillMaxSize()

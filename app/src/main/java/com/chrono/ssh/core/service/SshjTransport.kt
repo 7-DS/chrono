@@ -162,7 +162,9 @@ class SshjTransport(
             authenticate(active.client, profile, credential, privateKeyPassphrase)
             val session = active.client.startSession()
             session.allocatePTY("xterm-256color", 80, 24, 0, 0, emptyMap())
-            profile.environment.forEach { env -> session.setEnvVar(env.key, env.value) }
+            profile.environment.forEach { env ->
+                runCatching { session.setEnvVar(env.key, env.value) }
+            }
             val shell = session.startShell()
             val sshSession = SshjShellSession(profile.id, active, session, shell)
             if (profile.startDirectory.isNotBlank()) {

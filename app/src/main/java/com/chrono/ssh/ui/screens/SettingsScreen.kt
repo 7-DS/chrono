@@ -44,6 +44,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -122,6 +126,7 @@ fun SettingsScreen(
     onClearCrashLogs: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var activeSection by remember { mutableStateOf<SettingsSection?>(null) }
     var diagnosticsOpen by remember { mutableStateOf(false) }
     var backupStatus by remember { mutableStateOf<String?>(null) }
@@ -138,13 +143,15 @@ fun SettingsScreen(
         val target = pendingHeadingFontTarget
         pendingHeadingFontTarget = null
         if (uri == null || target == null) return@rememberLauncherForActivityResult
-        runCatching {
-            importHeadingFont(context, uri, target)
-        }.onSuccess { path ->
-            onSettingsChange(settings.withHeadingFontPath(target, path))
-            headingFontStatus = "${target.label} heading font imported."
-        }.onFailure {
-            headingFontStatus = "Font import failed: ${it.message ?: it::class.java.simpleName}"
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { importHeadingFont(context, uri, target) }
+            }.onSuccess { path ->
+                onSettingsChange(settings.withHeadingFontPath(target, path))
+                headingFontStatus = "${target.label} heading font imported."
+            }.onFailure {
+                headingFontStatus = "Font import failed: ${it.message ?: it::class.java.simpleName}"
+            }
         }
     }
     fun backupReportMessage(report: BackupImportReport): String {
@@ -164,76 +171,93 @@ fun SettingsScreen(
     }
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.openOutputStream(uri)?.use { output ->
-                output.write((pendingExportText ?: backupContent).toByteArray(Charsets.UTF_8))
-            } ?: error("Could not create backup file.")
-        }.onSuccess {
-            backupStatus = "Backup exported."
-        }.onFailure {
-            backupStatus = "Export failed: ${it.message ?: it::class.java.simpleName}"
-        }.also {
-            pendingExportText = null
+        val exportPayload = pendingExportText ?: backupContent
+        pendingExportText = null
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { output ->
+                        output.write(exportPayload.toByteArray(Charsets.UTF_8))
+                    } ?: error("Could not create backup file.")
+                }
+            }.onSuccess {
+                backupStatus = "Backup exported."
+            }.onFailure {
+                backupStatus = "Export failed: ${it.message ?: it::class.java.simpleName}"
+            }
         }
     }
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
-        }.map { text ->
-            if (BackupEncryptionCodec.isEncrypted(text)) {
-                pendingEncryptedImport = text
-                null
-            } else {
-                if (importWillMerge) onImportBackupMetadata(text) else onInspectBackupImport(text)
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                }
+            }.map { text ->
+                if (BackupEncryptionCodec.isEncrypted(text)) {
+                    pendingEncryptedImport = text
+                    null
+                } else {
+                    if (importWillMerge) onImportBackupMetadata(text) else onInspectBackupImport(text)
+                }
             }
+                .onSuccess { report ->
+                    backupStatus = report?.let(::backupReportMessage) ?: "Encrypted backup selected. Enter passphrase."
+                    if (report != null) importWillMerge = false
+                }
+                .onFailure {
+                    backupStatus = "Import check failed: ${it.message ?: it::class.java.simpleName}"
+                }
         }
-            .onSuccess { report ->
-                backupStatus = report?.let(::backupReportMessage) ?: "Encrypted backup selected. Enter passphrase."
-                if (report != null) importWillMerge = false
-            }
-            .onFailure {
-                backupStatus = "Import check failed: ${it.message ?: it::class.java.simpleName}"
-            }
     }
     val hostQrImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, bounds)
-            } ?: error("Could not open QR image.")
-            var sampleSize = 1
-            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-            while (maxDim / sampleSize > 1024) {
-                sampleSize *= 2
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, bounds)
+                    } ?: error("Could not open QR image.")
+                    check(bounds.outWidth > 0 && bounds.outHeight > 0) { "Invalid QR image." }
+                    var sampleSize = 1
+                    val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+                    while (maxDim / sampleSize > 1024) {
+                        sampleSize *= 2
+                    }
+                    val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                    val bitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, opts)
+                    } ?: error("Could not decode QR image.")
+                    try {
+                        val pixels = IntArray(bitmap.width * bitmap.height)
+                        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                        HostShareQrCodec.decodePixels(bitmap.width, bitmap.height, pixels)
+                            ?: error("No ChronoSSH QR code found.")
+                    } finally {
+                        bitmap.recycle()
+                    }
+                }
+            }.onSuccess { payload ->
+                backupStatus = onImportHostShareLink(payload)
+            }.onFailure {
+                backupStatus = "QR import failed: ${it.message ?: it::class.java.simpleName}"
             }
-            val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-            val bitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, opts)
-            } ?: error("Could not decode QR image.")
-            try {
-                val pixels = IntArray(bitmap.width * bitmap.height)
-                bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-                HostShareQrCodec.decodePixels(bitmap.width, bitmap.height, pixels)
-                    ?: error("No ChronoSSH QR code found.")
-            } finally {
-                bitmap.recycle()
-            }
-        }.onSuccess { payload ->
-            backupStatus = onImportHostShareLink(payload)
-        }.onFailure {
-            backupStatus = "QR import failed: ${it.message ?: it::class.java.simpleName}"
         }
     }
     val sshConfigImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
-        }.onSuccess { text ->
-            backupStatus = onImportOpenSshConfig(text)
-        }.onFailure {
-            backupStatus = "SSH config import failed: ${it.message ?: it::class.java.simpleName}"
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                }
+            }.onSuccess { text ->
+                backupStatus = onImportOpenSshConfig(text)
+            }.onFailure {
+                backupStatus = "SSH config import failed: ${it.message ?: it::class.java.simpleName}"
+            }
         }
     }
     pinDialogMode?.let { mode ->
@@ -246,8 +270,8 @@ fun SettingsScreen(
                     PinDialogMode.Set -> {
                         PinLockPolicy.validatePin(nextPin)?.let { error ->
                             securityStatus = error
-                        } ?: run {
-                            val result = PinLockPolicy.hashPin(nextPin)
+                        } ?: scope.launch {
+                            val result = withContext(Dispatchers.Default) { PinLockPolicy.hashPin(nextPin) }
                             val nextSettings = settings.copy(appLockPinHash = result.hash, appLockPinSalt = result.salt)
                             onSettingsChange(nextSettings)
                             securityStatus = "App lock is on. Use Lock Now to test it, or leave and return to the app."
@@ -255,28 +279,39 @@ fun SettingsScreen(
                         }
                     }
                     PinDialogMode.Change -> {
-                        if (!PinLockPolicy.verify(currentPin, settings.appLockPinHash, settings.appLockPinSalt)) {
-                            securityStatus = "Current PIN is incorrect."
-                        } else {
-                            PinLockPolicy.validatePin(nextPin)?.let { error ->
-                                securityStatus = error
-                            } ?: run {
-                                val result = PinLockPolicy.hashPin(nextPin)
-                                val nextSettings = settings.copy(appLockPinHash = result.hash, appLockPinSalt = result.salt)
-                                onSettingsChange(nextSettings)
-                                securityStatus = "PIN changed."
-                                pinDialogMode = null
+                        scope.launch {
+                            val currentOk = withContext(Dispatchers.Default) {
+                                PinLockPolicy.verify(currentPin, settings.appLockPinHash, settings.appLockPinSalt)
+                            }
+                            if (!currentOk) {
+                                securityStatus = "Current PIN is incorrect."
+                            } else {
+                                val validationError = PinLockPolicy.validatePin(nextPin)
+                                if (validationError != null) {
+                                    securityStatus = validationError
+                                } else {
+                                    val result = withContext(Dispatchers.Default) { PinLockPolicy.hashPin(nextPin) }
+                                    val nextSettings = settings.copy(appLockPinHash = result.hash, appLockPinSalt = result.salt)
+                                    onSettingsChange(nextSettings)
+                                    securityStatus = "PIN changed."
+                                    pinDialogMode = null
+                                }
                             }
                         }
                     }
                     PinDialogMode.Disable -> {
-                        if (PinLockPolicy.verify(currentPin, settings.appLockPinHash, settings.appLockPinSalt)) {
-                            val nextSettings = settings.copy(appLockPinHash = null, appLockPinSalt = null, appLockBiometricEnabled = false)
-                            onSettingsChange(nextSettings)
-                            securityStatus = "App lock disabled."
-                            pinDialogMode = null
-                        } else {
-                            securityStatus = "Current PIN is incorrect."
+                        scope.launch {
+                            val currentOk = withContext(Dispatchers.Default) {
+                                PinLockPolicy.verify(currentPin, settings.appLockPinHash, settings.appLockPinSalt)
+                            }
+                            if (currentOk) {
+                                val nextSettings = settings.copy(appLockPinHash = null, appLockPinSalt = null, appLockBiometricEnabled = false)
+                                onSettingsChange(nextSettings)
+                                securityStatus = "App lock disabled."
+                                pinDialogMode = null
+                            } else {
+                                securityStatus = "Current PIN is incorrect."
+                            }
                         }
                     }
                 }
@@ -395,12 +430,21 @@ fun SettingsScreen(
             requireConfirmation = true,
             onDismiss = { encryptExportOpen = false },
             onConfirm = { passphrase ->
-                runCatching {
-                    pendingExportText = BackupEncryptionCodec.encryptToString(backupContent, passphrase.toCharArray())
-                    encryptExportOpen = false
-                    exportLauncher.launch("ChronoSSH-${System.currentTimeMillis()}.chronossh.enc")
-                }.onFailure {
-                    backupStatus = "Encryption failed: ${it.message ?: it::class.java.simpleName}"
+                val passChars = passphrase.toCharArray()
+                scope.launch {
+                    runCatching {
+                        withContext(Dispatchers.Default) {
+                            BackupEncryptionCodec.encryptToString(backupContent, passChars)
+                        }
+                    }.onSuccess { encrypted ->
+                        pendingExportText = encrypted
+                        encryptExportOpen = false
+                        exportLauncher.launch("ChronoSSH-${System.currentTimeMillis()}.chronossh.enc")
+                    }.onFailure {
+                        backupStatus = "Encryption failed: ${it.message ?: it::class.java.simpleName}"
+                    }.also {
+                        passChars.fill('\u0000')
+                    }
                 }
             }
         )
@@ -424,15 +468,23 @@ fun SettingsScreen(
                 importWillMerge = false
             },
             onConfirm = { passphrase ->
-                runCatching {
-                    val plainText = BackupEncryptionCodec.decryptToString(encryptedText, passphrase.toCharArray())
-                    if (importWillMerge) onImportBackupMetadata(plainText) else onInspectBackupImport(plainText)
-                }.onSuccess { report ->
-                    backupStatus = backupReportMessage(report)
-                    pendingEncryptedImport = null
-                    importWillMerge = false
-                }.onFailure {
-                    backupStatus = "Decrypt failed: ${it.message ?: it::class.java.simpleName}"
+                val passChars = passphrase.toCharArray()
+                val shouldMerge = importWillMerge
+                scope.launch {
+                    runCatching {
+                        val plainText = withContext(Dispatchers.Default) {
+                            BackupEncryptionCodec.decryptToString(encryptedText, passChars)
+                        }
+                        if (shouldMerge) onImportBackupMetadata(plainText) else onInspectBackupImport(plainText)
+                    }.onSuccess { report ->
+                        backupStatus = backupReportMessage(report)
+                        pendingEncryptedImport = null
+                        importWillMerge = false
+                    }.onFailure {
+                        backupStatus = "Decrypt failed: ${it.message ?: it::class.java.simpleName}"
+                    }.also {
+                        passChars.fill('\u0000')
+                    }
                 }
             }
         )

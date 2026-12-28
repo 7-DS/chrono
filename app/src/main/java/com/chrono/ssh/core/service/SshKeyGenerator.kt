@@ -20,11 +20,12 @@ object SshKeyGenerator {
         val publicKey = privateKey.generatePublicKey().encoded
         val safeComment = safeComment(comment)
         val publicBlob = sshString("ssh-ed25519") + sshString(publicKey)
+        val combinedKey = seed + publicKey
         val privatePayload = uint32(0x0f0e0d0c) +
             uint32(0x0f0e0d0c) +
             sshString("ssh-ed25519") +
             sshString(publicKey) +
-            sshString(seed + publicKey) +
+            sshString(combinedKey) +
             sshString(safeComment)
         val privateBody = privatePayload + openSshPadding(privatePayload.size)
         val body = "openssh-key-v1\u0000".toByteArray(Charsets.UTF_8) +
@@ -34,11 +35,19 @@ object SshKeyGenerator {
             uint32(1) +
             sshString(publicBlob) +
             sshString(privateBody)
-        val encoded = Base64.getMimeEncoder(70, "\n".toByteArray()).encodeToString(body)
-        return GeneratedSshKey(
-            privateKeyPem = "-----BEGIN OPENSSH PRIVATE KEY-----\n$encoded\n-----END OPENSSH PRIVATE KEY-----",
-            authorizedPublicKey = "ssh-ed25519 ${Base64.getEncoder().encodeToString(publicBlob)} $safeComment"
-        )
+        return try {
+            val encoded = Base64.getMimeEncoder(70, "\n".toByteArray()).encodeToString(body)
+            GeneratedSshKey(
+                privateKeyPem = "-----BEGIN OPENSSH PRIVATE KEY-----\n$encoded\n-----END OPENSSH PRIVATE KEY-----",
+                authorizedPublicKey = "ssh-ed25519 ${Base64.getEncoder().encodeToString(publicBlob)} $safeComment"
+            )
+        } finally {
+            seed.fill(0)
+            combinedKey.fill(0)
+            privatePayload.fill(0)
+            privateBody.fill(0)
+            body.fill(0)
+        }
     }
 
     fun rsa(comment: String = "chronossh", bits: Int = 3072, random: SecureRandom = SecureRandom()): GeneratedSshKey {
@@ -70,11 +79,17 @@ object SshKeyGenerator {
             uint32(1) +
             sshString(publicBlob) +
             sshString(privateBody)
-        val encoded = Base64.getMimeEncoder(70, "\n".toByteArray()).encodeToString(body)
-        return GeneratedSshKey(
-            privateKeyPem = "-----BEGIN OPENSSH PRIVATE KEY-----\n$encoded\n-----END OPENSSH PRIVATE KEY-----",
-            authorizedPublicKey = "ssh-rsa ${Base64.getEncoder().encodeToString(publicBlob)} $safeComment"
-        )
+        return try {
+            val encoded = Base64.getMimeEncoder(70, "\n".toByteArray()).encodeToString(body)
+            GeneratedSshKey(
+                privateKeyPem = "-----BEGIN OPENSSH PRIVATE KEY-----\n$encoded\n-----END OPENSSH PRIVATE KEY-----",
+                authorizedPublicKey = "ssh-rsa ${Base64.getEncoder().encodeToString(publicBlob)} $safeComment"
+            )
+        } finally {
+            privatePayload.fill(0)
+            privateBody.fill(0)
+            body.fill(0)
+        }
     }
 
     private fun safeComment(comment: String): String {

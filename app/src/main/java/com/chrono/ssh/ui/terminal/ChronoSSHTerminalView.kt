@@ -95,6 +95,7 @@ class ChronoSSHTerminalView(context: Context) : View(context) {
     private var lastAppliedCellWidthPx = -1
     private var lastAppliedCellHeightPx = -1
     private var pendingResize: Runnable? = null
+    private var pendingSoftInputRetry: Runnable? = null
     // Uptime (ms) of the last applied PTY reflow, for the leading-edge resize debounce.
     private var lastResizeApplyUptimeMs = 0L
 
@@ -455,6 +456,8 @@ class ChronoSSHTerminalView(context: Context) : View(context) {
         scroller.forceFinished(true)
         velocityTracker?.recycle()
         velocityTracker = null
+        pendingSoftInputRetry?.let(::removeCallbacks)
+        pendingSoftInputRetry = null
         stopDirectionalSwipeRepeat()
         super.onDetachedFromWindow()
     }
@@ -516,6 +519,7 @@ class ChronoSSHTerminalView(context: Context) : View(context) {
         val gestureHandled = gestureDetector.onTouchEvent(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_UP -> {
+                if (!isDragScrolling) performClick()
                 maybeFlingFromVelocity()
                 scrollAccumulatorPx = 0f
                 altScrollAccumulatorPx = 0f
@@ -1087,9 +1091,13 @@ class ChronoSSHTerminalView(context: Context) : View(context) {
                 val shown = resultCode == InputMethodManager.RESULT_SHOWN ||
                     resultCode == InputMethodManager.RESULT_UNCHANGED_SHOWN
                 if (!shown && attempt < SOFT_INPUT_MAX_RETRIES) {
-                    postDelayed({
+                    pendingSoftInputRetry?.let(::removeCallbacks)
+                    val retry = Runnable {
+                        pendingSoftInputRetry = null
                         if (isAttachedToWindow && keyboardRequested) requestSoftInput(imm, attempt + 1)
-                    }, SOFT_INPUT_RETRY_DELAY_MS)
+                    }
+                    pendingSoftInputRetry = retry
+                    postDelayed(retry, SOFT_INPUT_RETRY_DELAY_MS)
                 }
             }
         }
@@ -1205,10 +1213,14 @@ internal fun terminalViewportCellForPoint(
     y: Float,
     cellWidthPx: Int,
     cellHeightPx: Int,
-    leftPaddingPx: Int = 0
+    leftPaddingPx: Int = 0,
+    maxColumns: Int = Int.MAX_VALUE,
+    maxRows: Int = Int.MAX_VALUE
 ): Pair<Int, Int> {
-    return ((x - leftPaddingPx.coerceAtLeast(0)) / cellWidthPx.coerceAtLeast(1)).toInt().coerceAtLeast(0) to
-        (y / cellHeightPx.coerceAtLeast(1)).toInt().coerceAtLeast(0)
+    val maxCol = (maxColumns - 1).coerceAtLeast(0)
+    val maxRow = (maxRows - 1).coerceAtLeast(0)
+    return ((x - leftPaddingPx.coerceAtLeast(0)) / cellWidthPx.coerceAtLeast(1)).toInt().coerceIn(0, maxCol) to
+        (y / cellHeightPx.coerceAtLeast(1)).toInt().coerceIn(0, maxRow)
 }
 
 private fun Int.hasMeta(mask: Int): Boolean = this and mask != 0

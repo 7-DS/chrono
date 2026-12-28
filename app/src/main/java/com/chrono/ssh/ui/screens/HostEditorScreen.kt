@@ -40,6 +40,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -235,19 +236,23 @@ fun HostEditorScreen(
     var importedRcloneRemotes by remember(server?.id) { mutableStateOf<List<ParsedRemote>>(emptyList()) }
     var prootInstallBusy by remember(server?.id) { mutableStateOf(false) }
     var prootCatalogOpen by remember(server?.id) { mutableStateOf(false) }
-    var prootInstallStatus by remember(server?.id) {
-        mutableStateOf(
+    var prootInstallStatus by remember(server?.id) { mutableStateOf("Checking rootfs...") }
+    LaunchedEffect(server?.id, server?.prootConfig) {
+        val status = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             prootStatusText(LocalProotRuntime.rootfsStatus(context, server?.prootConfig ?: ProotProfileConfig()))
-        )
+        }
+        prootInstallStatus = status
     }
     var manualOsOpen by remember(server?.id) { mutableStateOf(false) }
     var osPickerOpen by remember(server?.id) { mutableStateOf(false) }
     var advancedSshOpen by remember(server?.id) { mutableStateOf(false) }
     var deleteSectionOpen by remember(server?.id) { mutableStateOf(false) }
-    val pastedKeyInfo = if (credentialType == CredentialType.PrivateKey && credentialSecret.isNotBlank()) {
-        KeyMaterialInspector.inspectPrivateKey(credentialSecret)
-    } else {
-        null
+    val pastedKeyInfo = remember(credentialType, credentialSecret) {
+        if (credentialType == CredentialType.PrivateKey && credentialSecret.isNotBlank()) {
+            KeyMaterialInspector.inspectPrivateKey(credentialSecret)
+        } else {
+            null
+        }
     }
     val jumpCandidates = remember(server?.id, servers) {
         servers.filter { candidate ->
@@ -296,30 +301,39 @@ fun HostEditorScreen(
             is RcloneConfigParseResult.Success -> {
                 importedRcloneRemotes = parsed.remotes.filter { it.name.isNotBlank() && it.type.isNotBlank() }
                 rcloneRemoteDialogOpen = importedRcloneRemotes.isNotEmpty()
-                var saveError: String? = null
-                if (importedRcloneRemotes.isNotEmpty()) {
-                    runCatching {
-                        val configDir = java.io.File(context.filesDir, "rclone").apply { mkdirs() }
-                        java.io.File(configDir, "rclone.conf").writeText(text)
-                    }.onFailure { failure ->
-                        saveError = "rclone.conf parsed but could not be saved: ${failure.message ?: failure::class.java.simpleName}"
+                if (importedRcloneRemotes.isEmpty()) {
+                    error = "No usable remotes found in rclone.conf."
+                } else {
+                    error = null
+                    scope.launch {
+                        runCatching {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                val configDir = java.io.File(context.filesDir, "rclone").apply { mkdirs() }
+                                java.io.File(configDir, "rclone.conf").writeText(text)
+                            }
+                        }.onFailure { failure ->
+                            error = "rclone.conf parsed but could not be saved: ${failure.message ?: failure::class.java.simpleName}"
+                        }
                     }
                 }
-                error = saveError ?: if (importedRcloneRemotes.isEmpty()) "No usable remotes found in rclone.conf." else null
             }
         }
     }
 
     val keyImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                KeyMaterialInspector.readPrivateKeyText(input)
-            }.orEmpty()
-        }.onSuccess { imported ->
-            importPrivateKeyText("File", imported)
-        }.onFailure { failure ->
-            error = "Key import failed: ${failure.message ?: failure::class.java.simpleName}"
+        scope.launch {
+            runCatching {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        KeyMaterialInspector.readPrivateKeyText(input)
+                    }.orEmpty()
+                }
+            }.onSuccess { imported ->
+                importPrivateKeyText("File", imported)
+            }.onFailure { failure ->
+                error = "Key import failed: ${failure.message ?: failure::class.java.simpleName}"
+            }
         }
     }
     val logoImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -331,12 +345,16 @@ fun HostEditorScreen(
     }
     val rcloneConfigImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
-        }.onSuccess { text ->
-            loadImportedRcloneConfig(text)
-        }.onFailure { failure ->
-            error = "rclone.conf import failed: ${failure.message ?: failure::class.java.simpleName}"
+        scope.launch {
+            runCatching {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                }
+            }.onSuccess { text ->
+                loadImportedRcloneConfig(text)
+            }.onFailure { failure ->
+                error = "rclone.conf import failed: ${failure.message ?: failure::class.java.simpleName}"
+            }
         }
     }
     val prootRootfsImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -772,24 +790,44 @@ fun HostEditorScreen(
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     SecondaryDeckButton("Generate Ed25519", Modifier.weight(1f)) {
-                        val generated = SshKeyGenerator.ed25519("${username.ifBlank { "user" }}@${host.ifBlank { "chronossh" }}")
-                        credentialType = CredentialType.PrivateKey
-                        credentialSecret = generated.privateKeyPem
-                        selectedCredentialId = null
-                        keyImportSummary = generated.authorizedPublicKey
-                        credentialPassphrase = ""
-                        savePassphrase = false
-                        error = null
+                        val comment = "${username.ifBlank { "user" }}@${host.ifBlank { "chronossh" }}"
+                        scope.launch {
+                            runCatching {
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                                    SshKeyGenerator.ed25519(comment)
+                                }
+                            }.onSuccess { generated ->
+                                credentialType = CredentialType.PrivateKey
+                                credentialSecret = generated.privateKeyPem
+                                selectedCredentialId = null
+                                keyImportSummary = generated.authorizedPublicKey
+                                credentialPassphrase = ""
+                                savePassphrase = false
+                                error = null
+                            }.onFailure { failure ->
+                                error = "Key generation failed: ${failure.message ?: failure::class.java.simpleName}"
+                            }
+                        }
                     }
                     SecondaryDeckButton("Generate RSA", Modifier.weight(1f)) {
-                        val generated = SshKeyGenerator.rsa("${username.ifBlank { "user" }}@${host.ifBlank { "chronossh" }}")
-                        credentialType = CredentialType.PrivateKey
-                        credentialSecret = generated.privateKeyPem
-                        selectedCredentialId = null
-                        keyImportSummary = generated.authorizedPublicKey
-                        credentialPassphrase = ""
-                        savePassphrase = false
-                        error = null
+                        val comment = "${username.ifBlank { "user" }}@${host.ifBlank { "chronossh" }}"
+                        scope.launch {
+                            runCatching {
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                                    SshKeyGenerator.rsa(comment)
+                                }
+                            }.onSuccess { generated ->
+                                credentialType = CredentialType.PrivateKey
+                                credentialSecret = generated.privateKeyPem
+                                selectedCredentialId = null
+                                keyImportSummary = generated.authorizedPublicKey
+                                credentialPassphrase = ""
+                                savePassphrase = false
+                                error = null
+                            }.onFailure { failure ->
+                                error = "Key generation failed: ${failure.message ?: failure::class.java.simpleName}"
+                            }
+                        }
                     }
                 }
                 Spacer(Modifier.height(10.dp))

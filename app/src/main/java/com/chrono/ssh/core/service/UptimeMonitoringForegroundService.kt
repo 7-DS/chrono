@@ -104,7 +104,6 @@ class UptimeMonitoringForegroundService : Service() {
     }
 
     private fun ensureChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(ChannelId, "Uptime monitoring", NotificationManager.IMPORTANCE_LOW).apply {
                 description = "Keeps chronoSSH uptime checks running in the background."
