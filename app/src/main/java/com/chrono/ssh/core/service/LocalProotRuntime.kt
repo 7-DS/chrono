@@ -269,12 +269,15 @@ object LocalProotRuntime {
 
     private const val MaxTarEntries = 200_000
     private const val MaxExtractedBytes = 4L * 1024L * 1024L * 1024L // 4 GiB
+    private const val MaxLongHeaderBytes = 64 * 1024
 
     internal fun extractTar(input: InputStream, target: File) {
         val header = ByteArray(512)
         val canonicalRoot = target.canonicalFile
         var entryCount = 0
         var totalBytes = 0L
+        var pendingLongPath: String? = null
+        var pendingLongLinkPath: String? = null
         while (true) {
             val read = input.readFullBlock(header)
             if (read == 0 || header.all { it == 0.toByte() }) return
@@ -283,16 +286,38 @@ object LocalProotRuntime {
             require(entryCount <= MaxTarEntries) { "Tar archive exceeds maximum entry count ($MaxTarEntries)." }
             val name = tarString(header, 0, 100)
             val prefix = tarString(header, 345, 155)
-            val path = listOf(prefix, name).filter { it.isNotBlank() }.joinToString("/")
+            val rawPath = listOf(prefix, name).filter { it.isNotBlank() }.joinToString("/")
             val size = tarOctal(header, 124, 12)
-            require(size >= 0L) { "Negative tar entry size for $path" }
+            require(size >= 0L) { "Negative tar entry size for $rawPath" }
             val mode = tarOctal(header, 100, 8).toInt()
             val type = header[156].toInt().toChar()
-            val linkTarget = tarString(header, 157, 100)
-            when (type) {
-                'x', 'g', 'L', 'K' -> {
+            val rawLinkTarget = tarString(header, 157, 100)
+            if (type == 'x' || type == 'g' || type == 'L' || type == 'K') {
+                if (type == 'g' || size > MaxLongHeaderBytes) {
+                    if (type != 'g') error("Tar extended header exceeds $MaxLongHeaderBytes bytes.")
                     input.skipExactly(size)
+                } else {
+                    val data = ByteArray(size.toInt())
+                    input.readExactly(data)
+                    when (type) {
+                        'L' -> pendingLongPath = String(data, Charsets.UTF_8).trimEnd('\u0000')
+                        'K' -> pendingLongLinkPath = String(data, Charsets.UTF_8).trimEnd('\u0000')
+                        'x' -> {
+                            val pax = parsePaxHeaders(String(data, Charsets.UTF_8))
+                            pax["path"]?.let { pendingLongPath = it }
+                            pax["linkpath"]?.let { pendingLongLinkPath = it }
+                        }
+                    }
                 }
+                val padding = (512 - (size % 512)) % 512
+                input.skipExactly(padding)
+                continue
+            }
+            val path = pendingLongPath ?: rawPath
+            val linkTarget = pendingLongLinkPath ?: rawLinkTarget
+            pendingLongPath = null
+            pendingLongLinkPath = null
+            when (type) {
                 '5' -> {
                     val output = safeOutputFile(canonicalRoot, path)
                     output.mkdirs()
@@ -324,6 +349,33 @@ object LocalProotRuntime {
             }
             val padding = (512 - (size % 512)) % 512
             input.skipExactly(padding)
+        }
+    }
+
+    private fun parsePaxHeaders(text: String): Map<String, String> {
+        val result = mutableMapOf<String, String>()
+        var offset = 0
+        while (offset < text.length) {
+            val space = text.indexOf(' ', offset)
+            if (space <= offset) break
+            val recordLen = text.substring(offset, space).toIntOrNull() ?: break
+            if (recordLen <= 0 || offset + recordLen > text.length) break
+            val record = text.substring(space + 1, offset + recordLen).trimEnd('\n')
+            val eq = record.indexOf('=')
+            if (eq > 0) {
+                result[record.substring(0, eq)] = record.substring(eq + 1)
+            }
+            offset += recordLen
+        }
+        return result
+    }
+
+    private fun InputStream.readExactly(dest: ByteArray) {
+        var offset = 0
+        while (offset < dest.size) {
+            val n = read(dest, offset, dest.size - offset)
+            if (n < 0) error("Unexpected EOF in tar extended header.")
+            offset += n
         }
     }
 

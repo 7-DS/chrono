@@ -17,9 +17,19 @@ class AndroidUdpAdapter : UdpSocketAdapter {
     private val socket = DatagramSocket()
     private val sendPacket = DatagramPacket(ByteArray(0), 0)
     private val recvPacket = DatagramPacket(ByteArray(0), 0)
+    @Volatile private var cachedHost: String? = null
+    @Volatile private var cachedAddress: InetAddress? = null
 
     override fun send(data: ByteArray, host: String, port: Int) {
-        sendPacket.address = InetAddress.getByName(host)
+        val addr = if (host == cachedHost && cachedAddress != null) {
+            cachedAddress!!
+        } else {
+            InetAddress.getByName(host).also {
+                cachedHost = host
+                cachedAddress = it
+            }
+        }
+        sendPacket.address = addr
         sendPacket.port = port
         sendPacket.setData(data, 0, data.size)
         socket.send(sendPacket)

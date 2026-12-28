@@ -15,24 +15,43 @@ private const val TAG = "RcloneClient"
  */
 class RcloneClient(context: Context) {
     private val appContext = context.applicationContext
-    private val initLock = Any()
-    @Volatile private var initialized = false
+
     /** Initialize the rclone library. Safe to call multiple times. */
-    fun initialize() = synchronized(initLock) {
-        if (initialized) return@synchronized
+    fun initialize() {
+        bridgeLock.writeLock().lock()
+        try {
+            initializeLocked()
+        } finally {
+            bridgeLock.writeLock().unlock()
+        }
+    }
+
+    private fun initializeLocked() {
+        if (bridgeInitialized) return
         val configDir = File(appContext.filesDir, "rclone")
         configDir.mkdirs()
         val configPath = File(configDir, "rclone.conf").absolutePath
         RcloneBridge.initialize(configPath)
-        initialized = true
+        bridgeInitialized = true
         Log.d(TAG, "Initialized with config: $configPath")
     }
+
     /** Shut down the rclone library. */
-    fun shutdown() = synchronized(initLock) {
-        if (!initialized) return@synchronized
-        RcloneBridge.shutdown()
-        initialized = false
+    fun shutdown() {
+        bridgeLock.writeLock().lock()
+        try {
+            shutdownLocked()
+        } finally {
+            bridgeLock.writeLock().unlock()
+        }
     }
+
+    private fun shutdownLocked() {
+        if (!bridgeInitialized) return
+        RcloneBridge.shutdown()
+        bridgeInitialized = false
+    }
+
     /**
      * Route outgoing rclone HTTP traffic through [socksUrl]
      * (e.g. `socks5://127.0.0.1:41234`) — typically the localhost SOCKS5
@@ -61,16 +80,21 @@ class RcloneClient(context: Context) {
     fun dumpConfigJson(): String = rpc("config/dump").toString()
     /** Restart rclone against the current config, unlock it, then dump decrypted config JSON. */
     fun unlockAndDumpConfigJson(configPassword: String): String {
-        shutdown()
-        initialize()
-        unlockConfig(configPassword)
-        return dumpConfigJson()
+        bridgeLock.writeLock().lock()
+        try {
+            shutdownLocked()
+            initializeLocked()
+            rpcLocked("config/unlock", JSONObject().put("configPassword", configPassword))
+            return rpcLocked("config/dump").toString()
+        } finally {
+            bridgeLock.writeLock().unlock()
+        }
     }
     /** Get configuration for a specific remote. */
     fun getRemoteConfig(name: String): Map<String, String> {
         val result = rpc("config/get", JSONObject().put("name", name))
         val map = mutableMapOf<String, String>()
-        result.keys().forEach { key -> map[key] = result.optString(key, "") }
+        result.keys().forEach { key -> map[key] = result.optStringNonNull(key) }
         return map
     }
     /** List available provider types with their metadata. */
@@ -335,7 +359,7 @@ class RcloneClient(context: Context) {
      * entries that actually errored; empty on any RPC failure.
      */
     fun getErroredTransfers(): List<TransferError> {
-        if (!initialized) return emptyList()
+        if (!bridgeInitialized) return emptyList()
         return try {
             val arr = rpc("core/transferred").optJSONArray("transferred")
                 ?: return emptyList()
@@ -362,7 +386,7 @@ class RcloneClient(context: Context) {
      * Returns the job ID for status polling.
      */
     fun startSync(config: SyncConfig): Long {
-        check(initialized) { "RcloneClient.initialize() must be called first" }
+        check(bridgeInitialized) { "RcloneClient.initialize() must be called first" }
         val params = JSONObject()
         params.put("srcFs", config.srcFs)
         params.put("dstFs", config.dstFs)
@@ -397,7 +421,7 @@ class RcloneClient(context: Context) {
     }
     /** Query the status of an async rclone job. */
     fun getJobStatus(jobId: Long): SyncJobStatus {
-        check(initialized) { "RcloneClient.initialize() must be called first" }
+        check(bridgeInitialized) { "RcloneClient.initialize() must be called first" }
         val result = rpc("job/status", JSONObject().put("jobid", jobId))
         return SyncJobStatus(
             jobId = jobId,
@@ -409,7 +433,7 @@ class RcloneClient(context: Context) {
     }
     /** Cancel a running async rclone job. */
     fun cancelJob(jobId: Long) {
-        check(initialized) { "RcloneClient.initialize() must be called first" }
+        check(bridgeInitialized) { "RcloneClient.initialize() must be called first" }
         try {
             rpc("job/stop", JSONObject().put("jobid", jobId))
         } catch (_: Exception) {
@@ -419,7 +443,7 @@ class RcloneClient(context: Context) {
     }
     /** Reset global transfer statistics (call before starting a new sync). */
     fun resetStats() {
-        if (!initialized) return
+        if (!bridgeInitialized) return
         try {
             rpc("core/stats-reset", JSONObject())
         } catch (_: Exception) {
@@ -433,7 +457,7 @@ class RcloneClient(context: Context) {
      * The server binds to 127.0.0.1 (loopback only).
      */
     fun startMediaServer(remote: String, preferredPort: Int = 0): Int {
-        check(initialized) { "RcloneClient.initialize() must be called first" }
+        check(bridgeInitialized) { "RcloneClient.initialize() must be called first" }
         val result = RcloneBridge.startMediaServer(remote, preferredPort.toLong())
         if (!result.isOk) {
             val error = try {
@@ -450,7 +474,7 @@ class RcloneClient(context: Context) {
      * Does not start a new server.
      */
     fun mediaServerPort(remote: String): Int? {
-        if (!initialized) return null
+        if (!bridgeInitialized) return null
         val result = RcloneBridge.mediaServerStatus()
         if (!result.isOk) return null
         val json = runCatching { JSONObject(result.output) }.getOrNull() ?: return null
@@ -461,7 +485,7 @@ class RcloneClient(context: Context) {
     }
     /** Stop the local media streaming HTTP server if running. */
     fun stopMediaServer() {
-        if (!initialized) return
+        if (!bridgeInitialized) return
         RcloneBridge.stopMediaServer()
     }
     // ── DLNA server ──────────────────────────────────────────────────
@@ -473,7 +497,6 @@ class RcloneClient(context: Context) {
      * Returns the server ID for later stopping.
      */
     fun startDlnaServer(remote: String, friendlyName: String = "Haven"): String {
-        check(initialized) { "RcloneClient.initialize() must be called first" }
         val params = JSONObject()
         params.put("type", "dlna")
         params.put("fs", "$remote:")
@@ -491,7 +514,9 @@ class RcloneClient(context: Context) {
         } catch (_: Exception) {
             // Server may already be stopped
         }
-        activeDlnaServerId = null
+        synchronized(this) {
+            if (activeDlnaServerId == id) activeDlnaServerId = null
+        }
     }
     /** Check whether the DLNA server is still running. */
     fun dlnaServerStatus(): Boolean {
@@ -500,7 +525,7 @@ class RcloneClient(context: Context) {
             val result = rpc("serve/list")
             val list = result.optJSONArray("list") ?: return false
             (0 until list.length()).any {
-                list.getJSONObject(it).optString("id") == id
+                list.getJSONObject(it).optStringNonNull("id") == id
             }
         } catch (_: Exception) {
             false
@@ -508,7 +533,16 @@ class RcloneClient(context: Context) {
     }
     // ── Internal ────────────────────────────────────────────────────────
     private fun rpc(method: String, params: JSONObject = JSONObject()): JSONObject {
-        check(initialized) { "RcloneClient.initialize() must be called first" }
+        bridgeLock.readLock().lock()
+        try {
+            return rpcLocked(method, params)
+        } finally {
+            bridgeLock.readLock().unlock()
+        }
+    }
+
+    private fun rpcLocked(method: String, params: JSONObject = JSONObject()): JSONObject {
+        check(bridgeInitialized) { "RcloneClient.initialize() must be called first" }
         val result = RcloneBridge.rpc(method, params.toString())
         if (!result.isOk) {
             val error = try {
@@ -516,7 +550,8 @@ class RcloneClient(context: Context) {
             } catch (_: Exception) {
                 result.output
             }
-            Log.w(TAG, "RPC $method failed (${result.status}): $error")
+            val loggedError = if (method.startsWith("config/")) "<redacted>" else error
+            Log.w(TAG, "RPC $method failed (${result.status}): $loggedError")
             throw RcloneException(method, result.status, error)
         }
         return try {
@@ -524,6 +559,15 @@ class RcloneClient(context: Context) {
         } catch (_: Exception) {
             JSONObject()
         }
+    }
+
+    private fun JSONObject.optStringNonNull(key: String, fallback: String = ""): String =
+        if (isNull(key)) fallback else optString(key, fallback)
+
+    companion object {
+        private val bridgeLock = java.util.concurrent.locks.ReentrantReadWriteLock()
+        @Volatile
+        private var bridgeInitialized = false
     }
     private fun parseOptions(arr: JSONArray?): List<ProviderOption> {
         if (arr == null) return emptyList()

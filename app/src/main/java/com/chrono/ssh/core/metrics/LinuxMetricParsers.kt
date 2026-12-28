@@ -190,12 +190,12 @@ object LinuxMetricParsers {
         val blocks = parts[0].toLongOrNull() ?: return null
         val available = parts[1].toLongOrNull() ?: return null
         val blockSize = parts[2].toLongOrNull()?.takeIf { it > 0L } ?: return null
-        val totalBytes = blocks * blockSize
-        val usedBytes = (blocks - available).coerceAtLeast(0L) * blockSize
-        if (totalBytes <= 0L) return null
+        val totalBytes = blocks.toDouble() * blockSize.toDouble()
+        val usedBytes = (blocks - available).coerceAtLeast(0L).toDouble() * blockSize.toDouble()
+        if (totalBytes <= 0.0 || !totalBytes.isFinite()) return null
         return DiskInfo(
-            usedGb = usedBytes / 1_073_741_824f,
-            totalGb = totalBytes / 1_073_741_824f
+            usedGb = (usedBytes / 1_073_741_824.0).toFloat(),
+            totalGb = (totalBytes / 1_073_741_824.0).toFloat()
         )
     }
 
@@ -522,8 +522,8 @@ object LinuxMetricParsers {
             healthy = parseSmartHealthy(block, attributes),
             selfTestStatus = parseSmartSelfTestStatus(block),
             temperatureCelsius = intValue(block, "current"),
-            powerOnHours = intValue(block, "hours") ?: rawString("Power_On_Hours")?.toIntOrNull(),
-            powerCycleCount = intValue(block, "power_cycle_count") ?: rawString("Power_Cycle_Count")?.toIntOrNull(),
+            powerOnHours = intValue(block, "hours") ?: rawString("Power_On_Hours")?.trim()?.takeWhile(Char::isDigit)?.toIntOrNull(),
+            powerCycleCount = intValue(block, "power_cycle_count") ?: rawString("Power_Cycle_Count")?.trim()?.takeWhile(Char::isDigit)?.toIntOrNull(),
             lifeLeftPercent = rawString("SSD_Life_Left")?.toIntOrNull(),
             lifetimeWritesGiB = rawString("Lifetime_Writes_GiB")?.toLongOrNull()
                 ?: rawString("Flash_Writes_GiB")?.toLongOrNull(),
@@ -688,7 +688,11 @@ object LinuxMetricParsers {
             ?: stringValue(block, "card_model")
             ?: stringValue(block, "device_name")
             ?: return null
-        val memoryBlock = block.substringAfter("\"memory\"", block.substringAfter("\"vram\"", ""))
+        val memoryBlock = run {
+            val afterKey = block.substringAfter("\"memory\"", block.substringAfter("\"vram\"", ""))
+            val objStart = afterKey.indexOf('{')
+            if (objStart < 0) "" else extractJsonObjectAt(afterKey, objStart)
+        }
         return GpuMetric(
             id = cleanMetricLabel(stringValue(block, "device_id") ?: stringValue(block, "gpu_id") ?: name),
             name = cleanMetricLabel(name),
@@ -716,6 +720,33 @@ object LinuxMetricParsers {
                 ?: intWithUnit(stringValue(block, "sclk"))
                 ?: intValue(block, "gpu_clock")
         )
+    }
+
+    private fun extractJsonObjectAt(input: String, startIndex: Int): String {
+        if (startIndex < 0 || startIndex >= input.length || input[startIndex] != '{') return ""
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (index in startIndex until input.length) {
+            val char = input[index]
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    char == '\\' -> escaped = true
+                    char == '"' -> inString = false
+                }
+                continue
+            }
+            when (char) {
+                '"' -> inString = true
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) return input.substring(startIndex, index + 1)
+                }
+            }
+        }
+        return ""
     }
 
     private fun splitJsonObjects(output: String): List<String> {

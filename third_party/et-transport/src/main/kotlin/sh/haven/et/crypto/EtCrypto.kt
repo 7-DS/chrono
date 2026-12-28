@@ -49,6 +49,11 @@ class EtCrypto(key: ByteArray, nonceMsb: Byte) {
         }
     }
 
+    fun clear() {
+        key.fill(0)
+        nonce.fill(0)
+    }
+
     /**
      * Encrypt plaintext. Returns MAC (16 bytes) + ciphertext.
      * Compatible with crypto_secretbox_easy output format.
@@ -61,20 +66,24 @@ class EtCrypto(key: ByteArray, nonceMsb: Byte) {
 
         // First 32 bytes of keystream = Poly1305 one-time key
         val subkey = ByteArray(32)
-        engine.processBytes(subkey, 0, 32, subkey, 0)
+        try {
+            engine.processBytes(subkey, 0, 32, subkey, 0)
 
-        // Encrypt plaintext (starting at stream offset 32)
-        val ciphertext = ByteArray(plaintext.size)
-        engine.processBytes(plaintext, 0, plaintext.size, ciphertext, 0)
+            // Encrypt plaintext (starting at stream offset 32)
+            val ciphertext = ByteArray(plaintext.size)
+            engine.processBytes(plaintext, 0, plaintext.size, ciphertext, 0)
 
-        // Compute Poly1305 MAC over ciphertext
-        val mac = ByteArray(MAC_BYTES)
-        val poly = Poly1305()
-        poly.init(KeyParameter(subkey))
-        poly.update(ciphertext, 0, ciphertext.size)
-        poly.doFinal(mac, 0)
+            // Compute Poly1305 MAC over ciphertext
+            val mac = ByteArray(MAC_BYTES)
+            val poly = Poly1305()
+            poly.init(KeyParameter(subkey))
+            poly.update(ciphertext, 0, ciphertext.size)
+            poly.doFinal(mac, 0)
 
-        return mac + ciphertext
+            return mac + ciphertext
+        } finally {
+            subkey.fill(0)
+        }
     }
 
     /**
@@ -95,24 +104,28 @@ class EtCrypto(key: ByteArray, nonceMsb: Byte) {
         engine.init(false, ParametersWithIV(KeyParameter(key), nonce))
 
         val subkey = ByteArray(32)
-        engine.processBytes(subkey, 0, 32, subkey, 0)
+        try {
+            engine.processBytes(subkey, 0, 32, subkey, 0)
 
-        // Verify MAC before decrypting
-        val expectedMac = ByteArray(MAC_BYTES)
-        val poly = Poly1305()
-        poly.init(KeyParameter(subkey))
-        poly.update(ciphertext, 0, ciphertext.size)
-        poly.doFinal(expectedMac, 0)
+            // Verify MAC before decrypting
+            val expectedMac = ByteArray(MAC_BYTES)
+            val poly = Poly1305()
+            poly.init(KeyParameter(subkey))
+            poly.update(ciphertext, 0, ciphertext.size)
+            poly.doFinal(expectedMac, 0)
 
-        if (!constantTimeEquals(receivedMac, expectedMac)) {
-            throw SecurityException("Poly1305 MAC verification failed")
+            if (!constantTimeEquals(receivedMac, expectedMac)) {
+                throw SecurityException("Poly1305 MAC verification failed")
+            }
+
+            // Decrypt (XSalsa20 is symmetric)
+            val plaintext = ByteArray(ciphertext.size)
+            engine.processBytes(ciphertext, 0, ciphertext.size, plaintext, 0)
+
+            return plaintext
+        } finally {
+            subkey.fill(0)
         }
-
-        // Decrypt (XSalsa20 is symmetric)
-        val plaintext = ByteArray(ciphertext.size)
-        engine.processBytes(ciphertext, 0, ciphertext.size, plaintext, 0)
-
-        return plaintext
     }
 
     private fun constantTimeEquals(a: ByteArray, b: ByteArray): Boolean {

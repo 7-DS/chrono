@@ -102,11 +102,24 @@ object HostOsDetector {
         val quoted = trimmed.length >= 2 &&
             ((trimmed.first() == '"' && trimmed.last() == '"') || (trimmed.first() == '\'' && trimmed.last() == '\''))
         val body = if (quoted) trimmed.substring(1, trimmed.length - 1) else trimmed
-        return body
-            .replace("\\\"", "\"")
-            .replace("\\'", "'")
-            .replace("\\\\", "\\")
-            .trim()
+        val out = StringBuilder(body.length)
+        var i = 0
+        while (i < body.length) {
+            val ch = body[i]
+            if (ch == '\\' && i + 1 < body.length) {
+                val next = body[i + 1]
+                when (next) {
+                    '"', '\'', '\\' -> {
+                        out.append(next)
+                        i += 2
+                        continue
+                    }
+                }
+            }
+            out.append(ch)
+            i += 1
+        }
+        return out.toString().trim()
     }
 
     private fun String.withVersion(version: String?): String {

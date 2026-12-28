@@ -186,6 +186,9 @@ internal class SmbFileShareClient private constructor(
         val smbPath = toSmbPath(toSharePath(path))
         withStaleShareRetry { activeShare ->
             runCatching { activeShare.rm(smbPath) }.getOrElse { fileError ->
+                val detail = "${fileError.message.orEmpty()} ${fileError::class.java.simpleName}".lowercase()
+                val looksLikeDirectory = "is_a_directory" in detail || "is a directory" in detail || "not a file" in detail
+                if (!looksLikeDirectory) throw fileError
                 runCatching { activeShare.rmdir(smbPath, false) }.getOrElse { throw fileError }
             }
         }
@@ -321,13 +324,23 @@ internal class SmbFileShareClient private constructor(
                 throw SshFailure.Authentication("SMB requires a saved password identity.")
             }
             val target = SmbTargetPolicy.from(profile)
-            val password = secretStore.loadSecret(credential.encryptedPayloadRef).toString(Charsets.UTF_8).toCharArray()
+            val secretBytes = secretStore.loadSecret(credential.encryptedPayloadRef)
+            val password = try {
+                secretBytes.toString(Charsets.UTF_8).toCharArray()
+            } finally {
+                secretBytes.fill(0)
+            }
             val client = SMBClient()
             var connection: Connection? = null
             try {
                 val conn = client.connect(target.host, target.port)
                 connection = conn
-                val session = conn.authenticate(AuthenticationContext(target.username, password.copyOf(), target.domain))
+                val authPassword = password.copyOf()
+                val session = try {
+                    conn.authenticate(AuthenticationContext(target.username, authPassword, target.domain))
+                } finally {
+                    authPassword.fill('\u0000')
+                }
                 val share = session.connectShare(target.share) as? DiskShare
                     ?: throw SshFailure.Unsupported("SMB share '${target.share}' is not a disk share.")
                 SmbFileShareClient(target, password, client, conn, session, share, downloadDir.apply { mkdirs() })

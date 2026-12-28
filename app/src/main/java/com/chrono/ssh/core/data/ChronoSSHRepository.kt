@@ -557,8 +557,16 @@ class ChronoSSHRepository(private val context: Context) {
 
     private fun quarantineCorruptFile(file: File) {
         if (!file.exists()) return
-        val target = File(file.parentFile, "${file.name}.corrupt-${System.currentTimeMillis()}")
+        val parent = file.parentFile ?: return
+        val target = File(parent, "${file.name}.corrupt-${System.currentTimeMillis()}")
         runCatching { file.renameTo(target) }.onFailure { runCatching { file.delete() } }
+        runCatching {
+            val prefix = "${file.name}.corrupt-"
+            parent.listFiles { entry -> entry.isFile && entry.name.startsWith(prefix) }
+                ?.sortedByDescending { it.lastModified() }
+                ?.drop(5)
+                ?.forEach { stale -> runCatching { stale.delete() } }
+        }
     }
 
     fun loadSettings(): AppSettings {
@@ -1297,7 +1305,10 @@ class ChronoSSHRepository(private val context: Context) {
     }
 
     fun knownHostFor(server: ServerProfile): KnownHost? {
-        return knownHosts.firstOrNull { it.host == server.host && it.port == server.port }
+        val targetHost = server.host.trim().trimEnd('.').lowercase()
+        return knownHosts.firstOrNull {
+            it.port == server.port && it.host.trim().trimEnd('.').lowercase() == targetHost
+        }
     }
 
     suspend fun reviewOrTrustKnownHost(server: ServerProfile): KnownHost? {
@@ -1858,10 +1869,14 @@ class ChronoSSHRepository(private val context: Context) {
                     PortForwardType.DynamicSocks -> sshTransport.startDynamicSocksForward(server, credential, next, onClosed)
                 }
             }.onSuccess { status ->
-                forwardStatuses[next.id] = status
-                appendEvent(next.serverId, ConnectionEventLevel.Success, status.lastMessage)
+                if (forwardRuntimeTokens[next.id] == runtimeToken) {
+                    forwardStatuses[next.id] = status
+                    appendEvent(next.serverId, ConnectionEventLevel.Success, status.lastMessage)
+                }
             }.onFailure { error ->
-                setForwardFailed(next, error.message ?: error::class.java.simpleName)
+                if (forwardRuntimeTokens[next.id] == runtimeToken) {
+                    setForwardFailed(next, error.message ?: error::class.java.simpleName)
+                }
             }
             return
         }
@@ -2129,8 +2144,11 @@ class ChronoSSHRepository(private val context: Context) {
         val bucket = message.noisyConnectionEventBucket() ?: return false
         val key = "$serverId|$bucket"
         val previous = lastNoisyEventAt[key]
+        if (previous != null && nowEpochMillis - previous < 15_000L) {
+            return true
+        }
         lastNoisyEventAt[key] = nowEpochMillis
-        return previous != null && nowEpochMillis - previous < 15_000L
+        return false
     }
 
     fun recordCrashContext(message: String) {
@@ -2479,7 +2497,7 @@ class ChronoSSHRepository(private val context: Context) {
         saveSftpBookmarks()
         saveTransfers()
 
-        return inspectBackupImport(text).copy(
+        return inspected.copy(
             skippedRows = skipped,
             insertedRows = mergeStats.inserted,
             updatedRows = mergeStats.updated,

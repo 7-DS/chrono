@@ -134,12 +134,10 @@ class ChronoSSHTerminalView(context: Context) : View(context) {
 
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
                 sendTerminalMouseEvent(e, TerminalEmulator.MOUSE_LEFT_BUTTON)?.let { handled ->
-                    if (handled) performClick()
                     return handled
                 }
                 tappedUrl(e)?.let { url ->
                     onUrlTap(url)
-                    performClick()
                     return true
                 }
                 requestFocus()

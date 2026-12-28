@@ -550,7 +550,11 @@ class SshjTransport(
             val input = client.getInputStream()
             val output = client.getOutputStream()
             val request = runCatching { Socks5Protocol.readConnectRequest(input, output) }
-                .onFailure { runCatching { Socks5Protocol.writeFailure(output) } }
+                .onFailure { error ->
+                    if (error !is Socks5ReplyAlreadySentException) {
+                        runCatching { Socks5Protocol.writeFailure(output) }
+                    }
+                }
                 .getOrNull() ?: return
             val direct = runCatching {
                 val channel = active.client.newDirectConnection(request.host, request.port)
@@ -777,8 +781,11 @@ class SshjTransport(
                                 publicKeyMaterial = credential.publicKeyPreview,
                                 passphrase = passphrase
                             )?.let(::add)
+                        }.ifEmpty {
                             if (!isOpenSshPrivateKey) {
-                                tempKeyProvider(client, credential, normalizedSecret, passphrase, tempKeyFiles, providerLoadErrors)?.let(::add)
+                                listOfNotNull(tempKeyProvider(client, credential, normalizedSecret, passphrase, tempKeyFiles, providerLoadErrors))
+                            } else {
+                                emptyList()
                             }
                         }.distinctBy { it.type.toString() + ":" + runCatching { it.public.toString() }.getOrDefault(it.toString()) }
                         if (providers.isEmpty()) {

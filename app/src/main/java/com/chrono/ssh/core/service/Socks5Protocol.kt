@@ -10,6 +10,8 @@ data class Socks5ConnectRequest(
     val port: Int
 )
 
+internal class Socks5ReplyAlreadySentException(message: String) : IllegalArgumentException(message)
+
 object Socks5Protocol {
     private const val Version = 0x05
     private const val NoAuth = 0x00
@@ -26,7 +28,7 @@ object Socks5Protocol {
         if (!methods.any { it.toInt() and 0xff == NoAuth }) {
             output.write(byteArrayOf(Version.toByte(), NoAcceptableMethods.toByte()))
             output.flush()
-            throw IllegalArgumentException("SOCKS5 client offered no no-auth method.")
+            throw Socks5ReplyAlreadySentException("SOCKS5 client offered no no-auth method.")
         }
         output.write(byteArrayOf(Version.toByte(), NoAuth.toByte()))
         output.flush()
@@ -40,13 +42,13 @@ object Socks5Protocol {
             AtypIpv6 -> InetAddress.getByAddress(ByteArray(16).also { readFully(input, it) }).hostAddress
             else -> {
                 writeReply(output, 0x08)
-                throw IllegalArgumentException("Unsupported SOCKS5 address type.")
+                throw Socks5ReplyAlreadySentException("Unsupported SOCKS5 address type.")
             }
         }
         val port = (readByte(input) shl 8) or readByte(input)
         if (command != Connect) {
             writeReply(output, 0x07)
-            throw IllegalArgumentException("Only SOCKS5 CONNECT is supported.")
+            throw Socks5ReplyAlreadySentException("Only SOCKS5 CONNECT is supported.")
         }
         HostEndpointValidator.errorFor(host)?.let { throw IllegalArgumentException("SOCKS5 target $it") }
         require(port in 1..65535) { "SOCKS5 target port must be between 1 and 65535." }

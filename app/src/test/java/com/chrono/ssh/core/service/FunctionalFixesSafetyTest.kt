@@ -309,4 +309,88 @@ class FunctionalFixesSafetyTest {
             com.chrono.ssh.core.data.openSshImportEndpointKey("EXAMPLE.COM.", 22, "Admin")
         )
     }
+
+    @Test
+    fun openSshConfigParserHandlesEqualsDelimiter() {
+        val parsed = OpenSshConfigParser.parse(
+            """
+            Host=mybox
+              HostName=example.com
+              User=deploy
+              Port=2222
+            """.trimIndent()
+        )
+        assertEquals(1, parsed.size)
+        assertEquals("mybox", parsed.first().alias)
+        assertEquals("example.com", parsed.first().hostName)
+        assertEquals("deploy", parsed.first().user)
+        assertEquals(2222, parsed.first().port)
+    }
+
+    @Test
+    fun hostOsDetectorUnescapesInSinglePass() {
+        val os = HostOsDetector.parse("""PRETTY_NAME="Foo \\\"Bar\""""", "")
+        assertEquals("""Foo \"Bar"""", os?.name)
+    }
+
+    @Test
+    fun vnStatParserSurvivesStrayClosingBraceAndSaturatesOverflow() {
+        val json = """
+            } {"interfaces":[{"name":"eth0","traffic":{"day":[{"date":{"year":2026,"month":12,"day":28},"rx":{"value":999999999,"unit":"TiB"},"tx":1}]}}]}
+        """.trimIndent()
+        val usage = VnStatParser.parse(json)
+        assertEquals(Long.MAX_VALUE, usage?.day?.receivedBytes)
+        assertEquals(1L, usage?.day?.transmittedBytes)
+    }
+
+    @Test
+    fun linuxMetricParsersHandleHugeStatFsAndSmartRawHours() {
+        val disk = com.chrono.ssh.core.metrics.LinuxMetricParsers.parseStatFilesystem("10000000000000000 5000000000000000 4096")
+        assertTrue(disk != null && disk.totalGb.isFinite() && disk.totalGb > 0f)
+
+        val smart = com.chrono.ssh.core.metrics.LinuxMetricParsers.parseSmartDisks(
+            """
+            {
+              "device": {"name": "/dev/sda"},
+              "model_name": "SSD",
+              "ata_smart_attributes": {"table": [{"name": "Power_On_Hours", "raw": {"string": "12345 (12 34 56)"}}]}
+            }
+            """.trimIndent()
+        )
+        assertEquals(12345, smart.firstOrNull()?.powerOnHours)
+    }
+
+    @Test
+    fun extractTarSupportsGnuLongNameHeader() {
+        val tempRoot = kotlin.io.path.createTempDirectory("chrono-tar-long-").toFile()
+        try {
+            val longPath = "a/".repeat(60) + "file.txt"
+            val payload = "hello".toByteArray(Charsets.UTF_8)
+            val baos = java.io.ByteArrayOutputStream()
+            fun writeHeader(name: String, size: Int, type: Char) {
+                val h = ByteArray(512)
+                name.toByteArray(Charsets.UTF_8).copyInto(h, 0, 0, minOf(name.length, 100))
+                "0000644\u0000".toByteArray().copyInto(h, 100)
+                String.format("%011o\u0000", size).toByteArray().copyInto(h, 124)
+                h[156] = type.code.toByte()
+                baos.write(h)
+            }
+            fun writeData(bytes: ByteArray) {
+                baos.write(bytes)
+                val pad = (512 - (bytes.size % 512)) % 512
+                if (pad > 0) baos.write(ByteArray(pad))
+            }
+            val longBytes = (longPath + "\u0000").toByteArray(Charsets.UTF_8)
+            writeHeader("././@LongLink", longBytes.size, 'L')
+            writeData(longBytes)
+            writeHeader(longPath.take(99), payload.size, '0')
+            writeData(payload)
+            baos.write(ByteArray(1024))
+
+            LocalProotRuntime.extractTar(java.io.ByteArrayInputStream(baos.toByteArray()), tempRoot)
+            assertEquals("hello", java.io.File(tempRoot, longPath).readText())
+        } finally {
+            LocalProotRuntime.deleteTreeSafely(tempRoot)
+        }
+    }
 }

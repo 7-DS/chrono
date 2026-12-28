@@ -68,10 +68,12 @@ object VnStatParser {
                     depth += 1
                 }
                 !inString && char == '}' -> {
-                    depth -= 1
-                    if (depth == 0 && start >= 0) {
-                        objects += output.substring(start, index + 1)
-                        start = -1
+                    if (depth > 0) {
+                        depth -= 1
+                        if (depth == 0 && start >= 0) {
+                            objects += output.substring(start, index + 1)
+                            start = -1
+                        }
                     }
                 }
             }
@@ -289,20 +291,31 @@ object VnStatParser {
     private fun String.trafficNumber(key: String, plainCountersAreKib: Boolean): Long {
         val base = firstNumber(key)
         val remainder = firstNumber("${key}k")
-        if (contains("\"${key}k\"")) return base * 1024L + remainder
+        if (contains("\"${key}k\"")) return satAdd(satMul(base, 1024L), remainder)
         val explicitBytes = firstNumber("${key}_bytes")
         if (explicitBytes > 0L) return explicitBytes
         val nestedBytes = nestedTrafficNumber(key, "bytes", "byte", "b")
         if (nestedBytes > 0L) return nestedBytes
         val nestedKib = nestedTrafficNumber(key, "kib", "KiB", "kibibytes", "kibibyte")
-        if (nestedKib > 0L) return nestedKib * 1024L
+        if (nestedKib > 0L) return satMul(nestedKib, 1024L)
         val nestedMib = nestedTrafficNumber(key, "mib", "MiB", "mebibytes", "mebibyte")
-        if (nestedMib > 0L) return nestedMib * 1024L * 1024L
+        if (nestedMib > 0L) return satMul(nestedMib, 1024L * 1024L)
         val nestedGib = nestedTrafficNumber(key, "gib", "GiB", "gibibytes", "gibibyte")
-        if (nestedGib > 0L) return nestedGib * 1024L * 1024L * 1024L
+        if (nestedGib > 0L) return satMul(nestedGib, 1024L * 1024L * 1024L)
         val valueWithUnit = nestedValueWithUnit(key)
         if (valueWithUnit > 0L) return valueWithUnit
-        return if (plainCountersAreKib) base * 1024L else base
+        return if (plainCountersAreKib) satMul(base, 1024L) else base
+    }
+
+    private fun satMul(a: Long, b: Long): Long {
+        if (a <= 0L || b <= 0L) return 0L
+        return if (a > Long.MAX_VALUE / b) Long.MAX_VALUE else a * b
+    }
+
+    private fun satAdd(a: Long, b: Long): Long {
+        if (a <= 0L) return b.coerceAtLeast(0L)
+        if (b <= 0L) return a
+        return if (a > Long.MAX_VALUE - b) Long.MAX_VALUE else a + b
     }
 
     private fun String.firstNumber(key: String): Long {
@@ -339,7 +352,7 @@ object VnStatParser {
             "t", "tb", "tib", "tbyte", "tbytes", "tebibyte", "tebibytes" -> 1024L * 1024L * 1024L * 1024L
             else -> return 0L
         }
-        return value * multiplier
+        return satMul(value, multiplier)
     }
 
     private fun String.nestedObjectStart(key: String): Int? {

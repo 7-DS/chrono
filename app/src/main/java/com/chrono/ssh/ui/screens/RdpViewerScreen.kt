@@ -184,6 +184,7 @@ fun RdpViewerScreen(
         val job = scope.launch {
             var createdSession: RdpSession? = null
             var createdForwardId: String? = null
+            val errorReported = java.util.concurrent.atomic.AtomicBoolean(false)
             try {
                 val password = withContext(Dispatchers.IO) { onLoadCredentialPayload(passwordCredential) }
                 val (targetHost, targetPort, socksProxy) = withContext(Dispatchers.IO) {
@@ -268,7 +269,7 @@ fun RdpViewerScreen(
                 }
                 nextSession.onError = { error ->
                     scope.launch {
-                        if (session === nextSession) {
+                        if (session === nextSession && errorReported.compareAndSet(false, true)) {
                             val chunk = nextSession.drainVerboseLog().orEmpty()
                             diagnosticsText = appendViewerDiagnostics(diagnosticsText, chunk)
                             val message = error.message ?: error::class.java.simpleName
@@ -290,7 +291,9 @@ fun RdpViewerScreen(
                 throw e
             } catch (error: Exception) {
                 val message = error.message ?: error::class.java.simpleName
-                onConnectionEvent(ConnectionEventLevel.Error, "RDP failed: $message")
+                if (errorReported.compareAndSet(false, true)) {
+                    onConnectionEvent(ConnectionEventLevel.Error, "RDP failed: $message")
+                }
                 val toClose = createdSession
                 val forwardToStop = createdForwardId ?: activeForwardId
                 session = null

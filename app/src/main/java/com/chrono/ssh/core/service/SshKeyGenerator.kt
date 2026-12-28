@@ -61,15 +61,19 @@ object SshKeyGenerator {
         val publicBlob = sshString("ssh-rsa") +
             sshMpInt(publicKey.publicExponent) +
             sshMpInt(publicKey.modulus)
+        val dBytes = sshMpInt(privateKey.privateExponent)
+        val iqmpBytes = sshMpInt(privateKey.crtCoefficient)
+        val pBytes = sshMpInt(privateKey.primeP)
+        val qBytes = sshMpInt(privateKey.primeQ)
         val privatePayload = uint32(0x0f0e0d0c) +
             uint32(0x0f0e0d0c) +
             sshString("ssh-rsa") +
             sshMpInt(publicKey.modulus) +
             sshMpInt(publicKey.publicExponent) +
-            sshMpInt(privateKey.privateExponent) +
-            sshMpInt(privateKey.crtCoefficient) +
-            sshMpInt(privateKey.primeP) +
-            sshMpInt(privateKey.primeQ) +
+            dBytes +
+            iqmpBytes +
+            pBytes +
+            qBytes +
             sshString(safeComment)
         val privateBody = privatePayload + openSshPadding(privatePayload.size)
         val body = "openssh-key-v1\u0000".toByteArray(Charsets.UTF_8) +
@@ -86,6 +90,10 @@ object SshKeyGenerator {
                 authorizedPublicKey = "ssh-rsa ${Base64.getEncoder().encodeToString(publicBlob)} $safeComment"
             )
         } finally {
+            dBytes.fill(0)
+            iqmpBytes.fill(0)
+            pBytes.fill(0)
+            qBytes.fill(0)
             privatePayload.fill(0)
             privateBody.fill(0)
             body.fill(0)

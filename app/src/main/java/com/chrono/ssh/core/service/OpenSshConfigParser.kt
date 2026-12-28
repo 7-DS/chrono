@@ -183,7 +183,7 @@ object OpenSshConfigParser {
                 quote != null -> token.append(char)
                 char == '"' || char == '\'' -> quote = char
                 char == '#' && token.isEmpty() -> break
-                char.isWhitespace() -> {
+                char.isWhitespace() || (char == '=' && out.isEmpty() && token.isNotEmpty()) -> {
                     if (token.isNotEmpty()) {
                         out += token.toString()
                         token.clear()

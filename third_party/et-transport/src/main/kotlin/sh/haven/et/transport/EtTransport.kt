@@ -257,5 +257,9 @@ class EtTransport(
         readJob?.cancel()
         writeExecutor.shutdownNow()
         try { writeExecutor.awaitTermination(500, TimeUnit.MILLISECONDS) } catch (_: Exception) {}
+        writer?.clear()
+        reader?.clear()
+        writer = null
+        reader = null
     }
 }
