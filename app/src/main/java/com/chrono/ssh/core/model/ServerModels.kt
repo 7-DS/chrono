@@ -581,7 +581,7 @@ data class MemoryMetrics(
     val swapTotalMb: Int
 ) {
     val usagePercent: Int
-        get() = if (totalMb == 0) 0 else ((usedMb.toFloat() / totalMb) * 100).toInt()
+        get() = if (totalMb <= 0) 0 else ((usedMb.toFloat() / totalMb) * 100).toInt().coerceIn(0, 100)
 }
 
 data class DiskMetrics(
@@ -594,7 +594,7 @@ data class DiskMetrics(
     val filesystems: List<FilesystemMetric> = emptyList()
 ) {
     val usagePercent: Int
-        get() = if (totalGb == 0f) 0 else ((usedGb / totalGb) * 100).toInt()
+        get() = if (totalGb <= 0f || totalGb.isNaN() || usedGb.isNaN()) 0 else ((usedGb / totalGb) * 100).toInt().coerceIn(0, 100)
 }
 
 data class FilesystemMetric(
@@ -605,7 +605,7 @@ data class FilesystemMetric(
     val sourcePath: String = ""
 ) {
     val usagePercent: Int
-        get() = if (totalGb == 0f) 0 else ((usedGb / totalGb) * 100).toInt()
+        get() = if (totalGb <= 0f || totalGb.isNaN() || usedGb.isNaN()) 0 else ((usedGb / totalGb) * 100).toInt().coerceIn(0, 100)
 }
 
 data class NetworkMetrics(

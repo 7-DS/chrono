@@ -46,10 +46,12 @@ object EtProtocol {
     fun readHandshakeMessage(input: InputStream): ByteArray {
         val lenBuf = readExact(input, 8)
         val length = ByteBuffer.wrap(lenBuf).order(ByteOrder.LITTLE_ENDIAN).long
-        require(length in 0..128 * 1024 * 1024) { "Invalid handshake length: $length" }
+        require(length in 0L..MAX_HANDSHAKE_BYTES) { "Invalid handshake length: $length" }
         if (length == 0L) return ByteArray(0)
         return readExact(input, length.toInt())
     }
+
+    private const val MAX_HANDSHAKE_BYTES = 1_048_576L
 
     // --- Data framing (4-byte BE length prefix) ---
 
@@ -102,7 +104,12 @@ object EtProtocol {
             val tag = data[pos++].toInt() and 0xFF
             when (tag) {
                 0x08 -> { val (v, p) = decodeVarint(data, pos); status = v.toInt(); pos = p }
-                0x12 -> { val (len, p) = decodeVarint(data, pos); error = String(data, p, len.toInt()); pos = p + len.toInt() }
+                0x12 -> {
+                    val (len, p) = decodeVarint(data, pos)
+                    val byteLen = requireRemaining(data.size, p, len)
+                    error = String(data, p, byteLen)
+                    pos = p + byteLen
+                }
                 else -> pos = skipField(data, pos, tag)
             }
         }
@@ -125,7 +132,12 @@ object EtProtocol {
         while (pos < data.size) {
             val tag = data[pos++].toInt() and 0xFF
             when (tag) {
-                0x0a -> { val (len, p) = decodeVarint(data, pos); error = String(data, p, len.toInt()); pos = p + len.toInt() }
+                0x0a -> {
+                    val (len, p) = decodeVarint(data, pos)
+                    val byteLen = requireRemaining(data.size, p, len)
+                    error = String(data, p, byteLen)
+                    pos = p + byteLen
+                }
                 else -> pos = skipField(data, pos, tag)
             }
         }
@@ -152,7 +164,12 @@ object EtProtocol {
         while (pos < data.size) {
             val tag = data[pos++].toInt() and 0xFF
             when (tag) {
-                0x0a -> { val (len, p) = decodeVarint(data, pos); buffer = data.copyOfRange(p, p + len.toInt()); pos = p + len.toInt() }
+                0x0a -> {
+                    val (len, p) = decodeVarint(data, pos)
+                    val byteLen = requireRemaining(data.size, p, len)
+                    buffer = data.copyOfRange(p, p + byteLen)
+                    pos = p + byteLen
+                }
                 else -> pos = skipField(data, pos, tag)
             }
         }
@@ -173,6 +190,12 @@ object EtProtocol {
 
     // --- Protobuf varint helpers ---
 
+    private fun requireRemaining(totalSize: Int, pos: Int, len: Long): Int {
+        val remaining = (totalSize - pos).toLong()
+        require(len in 0L..remaining) { "Protobuf length $len out of bounds (remaining=$remaining)" }
+        return len.toInt()
+    }
+
     private fun encodeVarint(value: Long): List<Byte> {
         var v = value
         val result = mutableListOf<Byte>()
@@ -191,19 +214,22 @@ object EtProtocol {
         while (pos < data.size) {
             val b = data[pos++].toInt() and 0xFF
             result = result or ((b.toLong() and 0x7F) shl shift)
-            if (b and 0x80 == 0) break
+            if (b and 0x80 == 0) return Pair(result, pos)
             shift += 7
             require(shift < 64) { "Varint too long" }
         }
-        return Pair(result, pos)
+        throw IllegalArgumentException("Truncated varint")
     }
 
     private fun skipField(data: ByteArray, pos: Int, tag: Int): Int {
         return when (tag and 0x07) {
             0 -> { val (_, p) = decodeVarint(data, pos); p }
-            1 -> pos + 8
-            2 -> { val (len, p) = decodeVarint(data, pos); p + len.toInt() }
-            5 -> pos + 4
+            1 -> { requireRemaining(data.size, pos, 8L); pos + 8 }
+            2 -> {
+                val (len, p) = decodeVarint(data, pos)
+                p + requireRemaining(data.size, p, len)
+            }
+            5 -> { requireRemaining(data.size, pos, 4L); pos + 4 }
             else -> throw IllegalArgumentException("Unknown wire type in tag $tag")
         }
     }

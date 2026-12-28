@@ -24,12 +24,13 @@ class LocalShellSession(
 ) : SshSession {
     override val id: String = "local-$serverId-${UUID.randomUUID()}"
     private val transcript = StringBuilder()
-    private var outputSink: (ByteArray) -> Unit = {}
+    @Volatile private var outputSink: (ByteArray) -> Unit = {}
     @Volatile private var closeHandler: () -> Unit = {}
     private val closed = AtomicBoolean(false)
+    private val reaped = AtomicBoolean(false)
     private val readerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var masterFd = -1
-    private var childPid = -1
+    @Volatile private var masterFd = -1
+    @Volatile private var childPid = -1
     private val masterPfd: ParcelFileDescriptor
     private val inputStream: FileInputStream
     private val outputStream: FileOutputStream
@@ -48,9 +49,23 @@ class LocalShellSession(
         if (fork[0] < 0) throw SshFailure.Network("Local PTY failed to start: errno=${fork[1]}")
         masterFd = fork[0]
         childPid = fork[1]
-        masterPfd = ParcelFileDescriptor.adoptFd(masterFd)
-        inputStream = FileInputStream(masterPfd.fileDescriptor)
-        outputStream = FileOutputStream(masterPfd.fileDescriptor)
+        var pfd: ParcelFileDescriptor? = null
+        try {
+            pfd = ParcelFileDescriptor.adoptFd(masterFd)
+            masterPfd = pfd
+            inputStream = FileInputStream(masterPfd.fileDescriptor)
+            outputStream = FileOutputStream(masterPfd.fileDescriptor)
+        } catch (error: Throwable) {
+            val pid = childPid
+            childPid = -1
+            masterFd = -1
+            if (pfd != null) runCatching { pfd.close() } else runCatching { ParcelFileDescriptor.adoptFd(fork[0]).close() }
+            if (pid > 0) {
+                runCatching { android.os.Process.killProcess(pid) }
+                runCatching { PtyBridge.nativeWaitPid(pid) }
+            }
+            throw error
+        }
 
         readerScope.launch {
             val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
@@ -59,14 +74,15 @@ class LocalShellSession(
                     val read = runCatching { inputStream.read(buffer) }.getOrElse { -1 }
                     if (read <= 0) break
                     val bytes = buffer.copyOf(read)
-                    transcript.append(bytes.toString(Charsets.UTF_8))
+                    synchronized(transcript) {
+                        appendBoundedTranscript(transcript, bytes.toString(Charsets.UTF_8))
+                    }
                     runCatching { outputSink(bytes) }
                 }
             } finally {
-                if (!closed.get()) {
-                    runCatching { PtyBridge.nativeWaitPid(childPid) }
-                }
+                val pid = childPid
                 closePty()
+                reapChildOnce(pid)
                 closeHandler()
                 readerScope.cancel()
             }
@@ -74,27 +90,43 @@ class LocalShellSession(
     }
 
     override val transcriptPreview: String
-        get() = transcript.toString().takeLast(1200)
+        get() = synchronized(transcript) { transcript.toString().takeLast(1200) }
     override val isConnected: Boolean get() = !closed.get()
 
     override suspend fun execute(command: String, timeoutSeconds: Long): CommandResult = withContext(Dispatchers.IO) {
         val proc = ProcessBuilder(resolveShell(), "-c", command).redirectErrorStream(false).start()
+        val maxBytes = 2 * 1024 * 1024
+        val stdoutOut = java.io.ByteArrayOutputStream()
+        val stderrOut = java.io.ByteArrayOutputStream()
+        val stdoutReader = Thread({
+            runCatching { proc.inputStream.use { copyBounded(it, stdoutOut, maxBytes) } }
+        }, "chrono-local-stdout").apply { isDaemon = true; start() }
+        val stderrReader = Thread({
+            runCatching { proc.errorStream.use { copyBounded(it, stderrOut, maxBytes) } }
+        }, "chrono-local-stderr").apply { isDaemon = true; start() }
         val finished = proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
         if (!finished) {
             proc.destroyForcibly()
+            runCatching { proc.inputStream.close() }
+            runCatching { proc.errorStream.close() }
+            runCatching { stdoutReader.join(500) }
+            runCatching { stderrReader.join(500) }
             return@withContext CommandResult(command, -1, "", "Command timed out after ${timeoutSeconds}s.")
         }
+        runCatching { stdoutReader.join(2_000) }
+        runCatching { stderrReader.join(2_000) }
         CommandResult(
             command = command,
             exitCode = proc.exitValue(),
-            stdout = proc.inputStream.readBytes().toString(Charsets.UTF_8),
-            stderr = proc.errorStream.readBytes().toString(Charsets.UTF_8)
+            stdout = stdoutOut.toString(Charsets.UTF_8.name()),
+            stderr = stderrOut.toString(Charsets.UTF_8.name())
         )
     }
 
     override suspend fun resizeTerminal(columns: Int, rows: Int) {
-        if (!closed.get() && masterFd >= 0) {
-            PtyBridge.nativeSetSize(masterFd, rows, columns)
+        val fd = masterFd
+        if (!closed.get() && fd >= 0) {
+            PtyBridge.nativeSetSize(fd, rows, columns)
         }
     }
 
@@ -113,19 +145,43 @@ class LocalShellSession(
     }
 
     override suspend fun close(): Unit = withContext(Dispatchers.IO) {
+        val pid = childPid
         closePty()
+        reapChildOnce(pid)
         readerScope.cancel()
         Unit
     }
 
+    private fun reapChildOnce(pid: Int) {
+        if (pid > 0 && reaped.compareAndSet(false, true)) {
+            runCatching { PtyBridge.nativeWaitPid(pid) }
+        }
+    }
+
+    private fun copyBounded(input: java.io.InputStream, output: java.io.ByteArrayOutputStream, maxBytes: Int) {
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            val allowed = (maxBytes - total).coerceAtLeast(0)
+            if (allowed > 0) {
+                val writeLen = minOf(read, allowed)
+                output.write(buffer, 0, writeLen)
+                total += writeLen
+            }
+        }
+    }
+
     private fun closePty() {
         if (!closed.compareAndSet(false, true)) return
+        val pid = childPid
+        masterFd = -1
+        childPid = -1
         runCatching { outputStream.close() }
         runCatching { inputStream.close() }
         runCatching { masterPfd.close() }
-        if (childPid > 0) runCatching { android.os.Process.killProcess(childPid) }
-        masterFd = -1
-        childPid = -1
+        if (pid > 0) runCatching { android.os.Process.killProcess(pid) }
     }
 
     companion object {

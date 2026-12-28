@@ -430,7 +430,44 @@ internal object HostDeletionPolicy {
 }
 
 class ChronoSSHRepository(private val context: Context) {
+    companion object {
+        private val fileLock = Any()
+
+        private fun writeFileAtomically(file: File, content: String) {
+            synchronized(fileLock) {
+                file.parentFile?.mkdirs()
+                val tmp = File(file.parentFile, "${file.name}.tmp-${Thread.currentThread().id}")
+                try {
+                    tmp.writeText(content)
+                    if (!tmp.renameTo(file)) {
+                        tmp.copyTo(file, overwrite = true)
+                        tmp.delete()
+                    }
+                } catch (error: Exception) {
+                    runCatching { tmp.delete() }
+                    throw error
+                }
+            }
+        }
+
+        fun isUptimeBackgroundMonitoringEnabled(context: Context): Boolean {
+            val settingsFile = File(File(context.filesDir, "ChronoSSH-state"), "settings.v1.txt")
+            return synchronized(fileLock) {
+                if (!settingsFile.exists()) return@synchronized false
+                runCatching {
+                    settingsFile.useLines { lines ->
+                        lines.firstOrNull { it.startsWith("uptimeBackgroundMonitoringEnabled=") }
+                            ?.substringAfter("=")
+                            ?.trim()
+                            ?.toBooleanStrictOrNull() ?: false
+                    }
+                }.getOrDefault(false)
+            }
+        }
+    }
+
     private val storeDir = File(context.filesDir, "ChronoSSH-state").apply { mkdirs() }
+    private val mergePasswordsMutex = kotlinx.coroutines.sync.Mutex()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val secretStore = AndroidSecretStore(context.applicationContext)
     private val serversFile = File(storeDir, "servers.v1.txt")
@@ -460,7 +497,6 @@ class ChronoSSHRepository(private val context: Context) {
     val terminalSessions = mutableStateListOf<TerminalSessionRecord>()
     val sftpBookmarks = mutableStateListOf<SftpBookmark>()
     val transfers = mutableStateListOf<TransferRecord>()
-    private val metricsCollector = SshMetricsCollector()
     private val collectingMetricsFor = mutableSetOf<String>()
     private val lastMetricsAttemptAt = mutableMapOf<String, Long>()
     private val forwardRuntimeTokens = mutableMapOf<String, Long>()
@@ -478,13 +514,16 @@ class ChronoSSHRepository(private val context: Context) {
             resolution.target
         },
         onHostKeySeen = { server, algorithm, fingerprint, state ->
-            HostKeyObservationPolicy.changedObservation(
+            val observation = HostKeyObservationPolicy.changedObservation(
                 server = server,
                 existing = knownHostFor(server),
                 algorithm = algorithm,
                 fingerprint = fingerprint,
                 nowEpochMillis = System.currentTimeMillis()
-            )?.let(::upsertKnownHost)
+            )
+            if (observation != null) {
+                upsertKnownHost(observation)
+            }
             appendEvent(
                 server.id,
                 if (state == HostKeyTrustState.Changed || state == HostKeyTrustState.Rejected) ConnectionEventLevel.Error else ConnectionEventLevel.Info,
@@ -598,7 +637,8 @@ class ChronoSSHRepository(private val context: Context) {
     fun saveSettings(settings: AppSettings) {
         val cleanSettings = sanitizeLoadedSettings(settings)
         runCatching {
-            settingsFile.writeText(
+            writeFileAtomically(
+                settingsFile,
                 listOf(
                     "themeModeName=${escape(cleanSettings.themeModeName)}",
                     "themeFamilyId=${escape(cleanSettings.themeFamilyId)}",
@@ -657,7 +697,6 @@ class ChronoSSHRepository(private val context: Context) {
             AppLockCrashRecoveryPolicy.shouldDisableAppLockAfterCrash(CrashLogStore.load(context), System.currentTimeMillis()) ||
             AppLockCrashRecoveryPolicy.renderMarkerExpired(settings.appLockRenderArmedAtEpochMillis, System.currentTimeMillis())
         ) {
-            CrashLogStore.clear(context)
             settings.copy(appLockPinHash = null, appLockPinSalt = null, appLockBiometricEnabled = false, appLockRenderArmedAtEpochMillis = null)
         } else {
             settings
@@ -714,7 +753,9 @@ class ChronoSSHRepository(private val context: Context) {
         }
         val identityCredentials = mutableMapOf<String, Credential>()
         importedProfiles.keys.mapNotNull { it.identityFile?.trim()?.takeIf(String::isNotBlank) }.distinct().forEach { identityFile ->
-            val credential = openSshIdentityCredential(identityFile, credentials.map { it.id }.toSet() + identityCredentials.values.map { it.id })
+            val usedIds = credentials.map { it.id }.toSet() + identityCredentials.values.map { it.id }
+            val usedLabels = credentials.map { it.label }.toSet() + identityCredentials.values.map { it.label }
+            val credential = openSshIdentityCredential(identityFile, usedIds, usedLabels = usedLabels)
             identityCredentials[identityFile] = credential
             upsertCredential(credential)
         }
@@ -1163,6 +1204,10 @@ class ChronoSSHRepository(private val context: Context) {
      * duplicate entries removed.
      */
     suspend fun mergeDuplicatePasswordCredentials(): Int {
+        return mergePasswordsMutex.lock().let { try { mergeDuplicatePasswordCredentialsLocked() } finally { mergePasswordsMutex.unlock() } }
+    }
+
+    private suspend fun mergeDuplicatePasswordCredentialsLocked(): Int {
         val passwordCreds = credentials.filter {
             it.type == CredentialType.Password && it.encryptedPayloadRef.startsWith("secret-")
         }
@@ -1175,12 +1220,12 @@ class ChronoSSHRepository(private val context: Context) {
                 continue // Can't read the payload — never merge on an unverified secret.
             }
             val signature = buildString {
-                append(cred.label.trim()); append(' ')
-                append(cred.username.trim()); append(' ')
-                append(cred.group.trim()); append(' ')
-                append(cred.tags.map { it.trim() }.filter { it.isNotEmpty() }.sorted().joinToString(",")); append(' ')
-                append(cred.notes.trim()); append(' ')
-                append(if (cred.favorite) "1" else "0"); append(' ')
+                append(cred.label.trim()); append('\u0000')
+                append(cred.username.trim()); append('\u0000')
+                append(cred.group.trim()); append('\u0000')
+                append(cred.tags.map { it.trim() }.filter { it.isNotEmpty() }.sorted().joinToString(",")); append('\u0000')
+                append(cred.notes.trim()); append('\u0000')
+                append(if (cred.favorite) "1" else "0"); append('\u0000')
                 append(secret)
             }
             groups.getOrPut(signature) { mutableListOf() }.add(cred)
@@ -1633,6 +1678,7 @@ class ChronoSSHRepository(private val context: Context) {
                 )
             }
         } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
             val current = snapshots[server.id] ?: seedSnapshot(server.id)
             snapshots[server.id] = current.copy(status = ServerStatus.Offline, collectedAtEpochMillis = System.currentTimeMillis())
             appendEvent(server.id, ConnectionEventLevel.Error, "Metrics connection failed: ${error.message ?: error::class.java.simpleName}")
@@ -1650,6 +1696,7 @@ class ChronoSSHRepository(private val context: Context) {
         forceDetails: Boolean = false
     ) {
         val latency = snapshots[server.id]?.latencyMs
+        val metricsCollector = SshMetricsCollector()
         try {
             lastMetricsAttemptAt[server.id] = System.currentTimeMillis()
             val detectedServer = runCatching { detectAndPersistHostOs(server, session) }
@@ -1679,10 +1726,12 @@ class ChronoSSHRepository(private val context: Context) {
                             ?.let { appendEvent(server.id, ConnectionEventLevel.Warning, it) }
                     }
                     .onFailure { error ->
+                        if (error is kotlinx.coroutines.CancellationException) throw error
                         appendEvent(server.id, ConnectionEventLevel.Warning, "Metric details skipped: ${error.message ?: error::class.java.simpleName}")
                     }
             }
         } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
             val current = snapshots[server.id] ?: seedSnapshot(server.id)
             snapshots[server.id] = current.copy(status = failureStatus, collectedAtEpochMillis = System.currentTimeMillis())
             appendEvent(server.id, ConnectionEventLevel.Error, "Metrics failed: ${error.message ?: error::class.java.simpleName}")
@@ -1730,6 +1779,10 @@ class ChronoSSHRepository(private val context: Context) {
     }
 
     fun upsertKnownHost(knownHost: KnownHost) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { upsertKnownHost(knownHost) }
+            return
+        }
         val index = knownHosts.indexOfFirst { it.id == knownHost.id }
         if (index >= 0) {
             knownHosts[index] = knownHost
@@ -1922,6 +1975,10 @@ class ChronoSSHRepository(private val context: Context) {
     }
 
     fun upsertTerminalSession(record: TerminalSessionRecord) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { upsertTerminalSession(record) }
+            return
+        }
         val normalized = TerminalSessionPersistencePolicy.normalizePersisted(record) ?: return
         val index = terminalSessions.indexOfFirst { it.id == normalized.id }
         if (index >= 0) {
@@ -2428,8 +2485,12 @@ class ChronoSSHRepository(private val context: Context) {
         return servers.firstOrNull { it.id == serverId }?.let { "${it.host}:${it.port}" } ?: serverId
     }
 
+    fun loadEnabledMonitoringServersSnapshot(): List<ServerProfile> {
+        return runCatching { loadServers().filter { it.monitoringConfig.enabled } }.getOrDefault(emptyList())
+    }
+
     private fun saveServers() {
-        serversFile.writeText(servers.joinToString("\n") { encodeServer(it) })
+        writeFileAtomically(serversFile, servers.joinToString("\n") { encodeServer(it) })
     }
 
     private fun loadServers(): List<ServerProfile> {
@@ -2438,7 +2499,7 @@ class ChronoSSHRepository(private val context: Context) {
 
     private fun saveEvents() {
         val events = connectionEvents.values.flatten().sortedBy { it.atEpochMillis }.takeLast(220)
-        eventsFile.writeText(events.joinToString("\n") { encodeEvent(it) })
+        writeFileAtomically(eventsFile, events.joinToString("\n") { encodeEvent(it) })
     }
 
     private fun loadEvents(): List<ConnectionEvent> {
@@ -2449,7 +2510,7 @@ class ChronoSSHRepository(private val context: Context) {
         val samples = metricHistory.values.flatten()
             .filter { it.status == ServerStatus.Online || it.status == ServerStatus.Offline }
             .let { MetricHistoryRetentionPolicy.retain(it, System.currentTimeMillis()) }
-        uptimeHistoryFile.writeText(samples.joinToString("\n") { UptimeHistoryPersistencePolicy.encode(it) })
+        writeFileAtomically(uptimeHistoryFile, samples.joinToString("\n") { UptimeHistoryPersistencePolicy.encode(it) })
     }
 
     private fun loadUptimeHistory(): List<MetricSnapshot> {
@@ -2459,7 +2520,7 @@ class ChronoSSHRepository(private val context: Context) {
     }
 
     private fun saveCredentials() {
-        credentialsFile.writeText(credentials.joinToString("\n") { encodeCredential(it) })
+        writeFileAtomically(credentialsFile, credentials.joinToString("\n") { encodeCredential(it) })
     }
 
     private fun loadCredentials(): List<Credential> {
@@ -2467,7 +2528,7 @@ class ChronoSSHRepository(private val context: Context) {
     }
 
     private fun saveKnownHosts() {
-        knownHostsFile.writeText(knownHosts.joinToString("\n") { encodeKnownHost(it) })
+        writeFileAtomically(knownHostsFile, knownHosts.joinToString("\n") { encodeKnownHost(it) })
     }
 
     private fun loadKnownHosts(): List<KnownHost> {
@@ -2475,7 +2536,7 @@ class ChronoSSHRepository(private val context: Context) {
     }
 
     private fun saveSnippets() {
-        snippetsFile.writeText(snippets.joinToString("\n") { encodeSnippet(it) })
+        writeFileAtomically(snippetsFile, snippets.joinToString("\n") { encodeSnippet(it) })
     }
 
     private fun loadSnippets(): List<Snippet> {
@@ -2483,7 +2544,7 @@ class ChronoSSHRepository(private val context: Context) {
     }
 
     private fun saveForwards() {
-        forwardsFile.writeText(forwards.joinToString("\n") { encodeForward(it) })
+        writeFileAtomically(forwardsFile, forwards.joinToString("\n") { encodeForward(it) })
     }
 
     private fun loadForwards(): List<PortForwardRule> {
@@ -2491,7 +2552,7 @@ class ChronoSSHRepository(private val context: Context) {
     }
 
     private fun saveTerminalSessions() {
-        terminalSessionsFile.writeText(terminalSessions.joinToString("\n") { encodeTerminalSession(it) })
+        writeFileAtomically(terminalSessionsFile, terminalSessions.joinToString("\n") { encodeTerminalSession(it) })
     }
 
     private fun loadTerminalSessions(): List<TerminalSessionRecord> {
@@ -2499,7 +2560,7 @@ class ChronoSSHRepository(private val context: Context) {
     }
 
     private fun saveSftpBookmarks() {
-        sftpBookmarksFile.writeText(sftpBookmarks.joinToString("\n") { encodeSftpBookmark(it) })
+        writeFileAtomically(sftpBookmarksFile, sftpBookmarks.joinToString("\n") { encodeSftpBookmark(it) })
     }
 
     private fun loadSftpBookmarks(): List<SftpBookmark> {
@@ -2507,20 +2568,21 @@ class ChronoSSHRepository(private val context: Context) {
     }
 
     private fun saveTransfers() {
-        transfersFile.writeText(transfers.takeLast(120).joinToString("\n") { encodeTransfer(it) })
+        writeFileAtomically(transfersFile, transfers.takeLast(120).joinToString("\n") { encodeTransfer(it) })
     }
 
     private fun loadTransfers(): List<TransferRecord> {
         return loadRecords(transfersFile, ::decodeTransfer).map(TransferPersistencePolicy::normalizeLoaded)
     }
 
-    private fun <T> loadRecords(file: File, decode: (String) -> T?): List<T> {
-        if (!file.exists()) return emptyList()
-        return runCatching {
-            file.readLines()
-                .filter { it.isNotBlank() }
-                .mapNotNull { line -> runCatching { decode(line) }.getOrNull() }
-        }.getOrDefault(emptyList())
+    private fun <T> loadRecords(file: File, decode: (String) -> T?): List<T> = synchronized(fileLock) {
+        if (!file.exists()) return@synchronized emptyList()
+        val lines = file.readLines().filter { it.isNotBlank() }
+        val decoded = lines.mapNotNull { line -> runCatching { decode(line) }.getOrNull() }
+        if (lines.isNotEmpty() && decoded.isEmpty()) {
+            throw java.io.IOException("Corrupt state file: ${file.name}")
+        }
+        decoded
     }
 
     private fun encodeServer(server: ServerProfile): String {
@@ -3510,11 +3572,18 @@ internal fun uniqueOpenSshImportName(alias: String, usedNames: Set<String>): Str
     }
 }
 
-internal fun openSshIdentityCredential(identityFile: String, usedIds: Set<String>, now: Long = System.currentTimeMillis()): Credential {
+internal fun openSshIdentityCredential(
+    identityFile: String,
+    usedIds: Set<String>,
+    now: Long = System.currentTimeMillis(),
+    usedLabels: Set<String> = emptySet()
+): Credential {
     val clean = identityFile.trim().take(256)
+    val baseLabel = "OpenSSH ${clean.substringAfterLast('/').ifBlank { "identity" }}"
+    val label = uniqueOpenSshImportName(baseLabel, usedLabels)
     return Credential(
         id = uniqueOpenSshIdentityCredentialId(clean, usedIds),
-        label = "OpenSSH ${clean.substringAfterLast('/').ifBlank { "identity" }}",
+        label = label,
         type = CredentialType.PrivateKey,
         publicKeyPreview = "IdentityFile $clean",
         encryptedPayloadRef = "pending",

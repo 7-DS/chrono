@@ -505,7 +505,6 @@ fun ChronoSSHApp(
         ).also { recovered ->
             if (recovered != loaded) {
                 repository.saveSettings(recovered)
-                CrashLogStore.clear(context.applicationContext)
             }
         }
     }
@@ -605,7 +604,7 @@ fun ChronoSSHApp(
     LaunchedEffect(context, appSettings.uptimeBackgroundMonitoringEnabled) {
         UptimeMonitoringForegroundService.setRunning(context, appSettings.uptimeBackgroundMonitoringEnabled)
     }
-    LaunchedEffect(context, activeConnectionCount, repository.servers.size) {
+    LaunchedEffect(context, activeConnectionCount, registeredTerminalSessionCount, repository.servers.size) {
         while (true) {
             val snapshots = TerminalSessionRegistry.snapshots()
             if (snapshots.isEmpty()) break
@@ -793,41 +792,57 @@ fun ChronoSSHApp(
                     ChronoSSHTerminalEngine(
                         profile = repository.terminalProfile,
                         onChanged = {
-                            terminalWorkspaces[workspaceKey]?.let { it.invalidations += 1 }
+                            val update = {
+                                terminalWorkspaces[workspaceKey]?.let { it.invalidations += 1 }
+                                Unit
+                            }
+                            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                                update()
+                            } else {
+                                android.os.Handler(android.os.Looper.getMainLooper()).post(update)
+                            }
                         },
                         onSessionDisconnected = { failedSession, error ->
-                            terminalWorkspaces[workspaceKey]?.let { workspace ->
-                                if (workspace.session === failedSession) {
-                                    workspace.session = null
-                                    workspace.lastAction = error?.let(::terminalUserFacingError) ?: "Connection interrupted. Reconnect to continue."
-                                    workspace.detachEngineIfInitialized()
-                                    repository.appendEvent(server.id, ConnectionEventLevel.Warning, "Terminal session dropped: ${workspace.lastAction}")
-                                    if (terminalShouldRequestReconnectAfterDrop(
-                                            autoReconnect = server.reconnectPolicy.autoReconnect,
-                                            hasPendingPassphrase = workspace.pendingPassphraseDecision != null,
-                                            hasPendingHostKey = workspace.pendingHostKey != null
+                            val handleDisconnect = {
+                                terminalWorkspaces[workspaceKey]?.let { workspace ->
+                                    if (workspace.session === failedSession) {
+                                        workspace.session = null
+                                        workspace.lastAction = error?.let(::terminalUserFacingError) ?: "Connection interrupted. Reconnect to continue."
+                                        workspace.detachEngineIfInitialized()
+                                        repository.appendEvent(server.id, ConnectionEventLevel.Warning, "Terminal session dropped: ${workspace.lastAction}")
+                                        if (terminalShouldRequestReconnectAfterDrop(
+                                                autoReconnect = server.reconnectPolicy.autoReconnect,
+                                                hasPendingPassphrase = workspace.pendingPassphraseDecision != null,
+                                                hasPendingHostKey = workspace.pendingHostKey != null
+                                            )
+                                        ) {
+                                            workspace.status = "Reconnecting"
+                                            workspace.lastAction = "Reconnecting after interruption"
+                                            workspace.requestReconnect()
+                                        } else {
+                                            workspace.status = "Closed"
+                                        }
+                                        repository.upsertTerminalSession(
+                                            TerminalSessionRecord(
+                                                id = failedSession.id,
+                                                serverId = server.id,
+                                                title = server.name,
+                                                status = ServerStatus.Offline,
+                                                startedAtEpochMillis = workspace.startedAtEpochMillis,
+                                                lastActiveEpochMillis = System.currentTimeMillis(),
+                                                transcriptPreview = failedSession.transcriptPreview,
+                                                tmuxSessionName = workspace.tmuxRestorableSessionName,
+                                                tmuxWindowIndex = workspace.tmuxRestorableWindowIndex
+                                            )
                                         )
-                                    ) {
-                                        workspace.status = "Reconnecting"
-                                        workspace.lastAction = "Reconnecting after interruption"
-                                        workspace.requestReconnect()
-                                    } else {
-                                        workspace.status = "Closed"
                                     }
-                                    repository.upsertTerminalSession(
-                                        TerminalSessionRecord(
-                                            id = failedSession.id,
-                                            serverId = server.id,
-                                            title = server.name,
-                                            status = ServerStatus.Offline,
-                                            startedAtEpochMillis = workspace.startedAtEpochMillis,
-                                            lastActiveEpochMillis = System.currentTimeMillis(),
-                                            transcriptPreview = failedSession.transcriptPreview,
-                                            tmuxSessionName = workspace.tmuxRestorableSessionName,
-                                            tmuxWindowIndex = workspace.tmuxRestorableWindowIndex
-                                        )
-                                    )
                                 }
+                                Unit
+                            }
+                            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                                handleDisconnect()
+                            } else {
+                                android.os.Handler(android.os.Looper.getMainLooper()).post(handleDisconnect)
                             }
                         }
                     )
@@ -856,10 +871,8 @@ fun ChronoSSHApp(
                 }
             }
         }
-        if (snapshots.isNotEmpty() && !terminalVisible) {
+        if (snapshots.isNotEmpty() && selectedConnectionServerId == null) {
             selectedConnectionServerId = snapshots.first().workspaceId
-            selectedTab = AppTab.Connections
-            terminalVisible = true
         }
     }
 
@@ -1022,10 +1035,14 @@ fun ChronoSSHApp(
             }
         } else if (deepLink == null) {
             HostShareLinkCodec.decode(payload)?.let { imported ->
-                repository.upsertServer(imported)
-                selectedTab = AppTab.Servers
-                selectedServerId = imported.id
-                repository.appendEvent(imported.id, ConnectionEventLevel.Success, "Host imported from link.")
+                runCatching {
+                    repository.upsertServer(imported)
+                    selectedTab = AppTab.Servers
+                    selectedServerId = imported.id
+                    repository.appendEvent(imported.id, ConnectionEventLevel.Success, "Host imported from link.")
+                }.onFailure { error ->
+                    repository.appendEvent("imports", ConnectionEventLevel.Error, "Host link import failed: ${error.message ?: error::class.java.simpleName}")
+                }
             }
         }
         onInboundHostShareLinkConsumed(payload)
@@ -1187,10 +1204,6 @@ fun ChronoSSHApp(
         AppBackground {
             Box(Modifier.fillMaxSize()) {
                 if (appLocked && appLockPinUsable(appSettings)) {
-                    LaunchedEffect(appSettings.appLockPinHash, appSettings.appLockPinSalt) {
-                        armAppLockRenderMarker()
-                        appLockRenderCrashContext(appSettings)?.let(repository::recordCrashContext)
-                    }
                     AppLockScreen(
                         settings = appSettings,
                         onRecoveredSettings = { recovered -> persistSettings(recovered) },
@@ -1375,9 +1388,18 @@ fun ChronoSSHApp(
                             onDeleteCredential = { credential ->
                                 scope.launch { repository.deleteCredential(credential.id) }
                             },
-                            onUpsertCredential = { credential -> repository.upsertCredential(credential) },
-                            onRenameCredential = { credential, label -> repository.renameCredential(credential.id, label) },
-                            onUnlinkCredential = { credential -> repository.unlinkCredentialFromHosts(credential.id) },
+                            onUpsertCredential = { credential ->
+                                runCatching { repository.upsertCredential(credential) }
+                                    .onFailure { error -> repository.appendEvent(credential.id, ConnectionEventLevel.Error, "Credential save failed: ${error.message ?: error::class.java.simpleName}") }
+                            },
+                            onRenameCredential = { credential, label ->
+                                runCatching { repository.renameCredential(credential.id, label) }
+                                    .onFailure { error -> repository.appendEvent(credential.id, ConnectionEventLevel.Error, "Credential rename failed: ${error.message ?: error::class.java.simpleName}") }
+                            },
+                            onUnlinkCredential = { credential ->
+                                runCatching { repository.unlinkCredentialFromHosts(credential.id) }
+                                    .onFailure { error -> repository.appendEvent(credential.id, ConnectionEventLevel.Error, "Credential unlink failed: ${error.message ?: error::class.java.simpleName}") }
+                            },
                             onAddPrivateKeyCredential = { label, secret, passphrase, savePassphrase ->
                                 scope.launch {
                                     runCatching {
@@ -1432,7 +1454,9 @@ fun ChronoSSHApp(
                                 registerSftpWorkspaceForConnections(it)
                             },
                             sshTransport = repository.sshTransport,
-                            backupPreview = repository.exportBackupPreview()
+                            backupPreview = remember(repository.servers.toList(), repository.credentials.toList(), repository.knownHosts.toList(), repository.snippets.toList(), repository.forwards.toList(), repository.sftpBookmarks.toList()) {
+                                repository.exportBackupPreview()
+                            }
                         )
 
                         is AppSurface.SftpBrowser -> SftpBrowserScreen(
@@ -1504,9 +1528,18 @@ fun ChronoSSHApp(
                             onDeleteCredential = { credential ->
                                 scope.launch { repository.deleteCredential(credential.id) }
                             },
-                            onUpsertCredential = { credential -> repository.upsertCredential(credential) },
-                            onRenameCredential = { credential, label -> repository.renameCredential(credential.id, label) },
-                            onUnlinkCredential = { credential -> repository.unlinkCredentialFromHosts(credential.id) },
+                            onUpsertCredential = { credential ->
+                                runCatching { repository.upsertCredential(credential) }
+                                    .onFailure { error -> repository.appendEvent(credential.id, ConnectionEventLevel.Error, "Credential save failed: ${error.message ?: error::class.java.simpleName}") }
+                            },
+                            onRenameCredential = { credential, label ->
+                                runCatching { repository.renameCredential(credential.id, label) }
+                                    .onFailure { error -> repository.appendEvent(credential.id, ConnectionEventLevel.Error, "Credential rename failed: ${error.message ?: error::class.java.simpleName}") }
+                            },
+                            onUnlinkCredential = { credential ->
+                                runCatching { repository.unlinkCredentialFromHosts(credential.id) }
+                                    .onFailure { error -> repository.appendEvent(credential.id, ConnectionEventLevel.Error, "Credential unlink failed: ${error.message ?: error::class.java.simpleName}") }
+                            },
                             onAddPrivateKeyCredential = { label, secret, passphrase, savePassphrase ->
                                 scope.launch {
                                     runCatching {
@@ -1556,7 +1589,9 @@ fun ChronoSSHApp(
                             onClearFinishedTransfers = { repository.clearFinishedTransfers() },
                             onSftpBookmarkChanged = { repository.upsertSftpBookmark(it) },
                             sshTransport = repository.sshTransport,
-                            backupPreview = repository.exportBackupPreview()
+                            backupPreview = remember(repository.servers.toList(), repository.credentials.toList(), repository.knownHosts.toList(), repository.snippets.toList(), repository.forwards.toList(), repository.sftpBookmarks.toList()) {
+                                repository.exportBackupPreview()
+                            }
                         )
 
                         AppSurface.Settings -> SettingsScreen(
@@ -1564,10 +1599,14 @@ fun ChronoSSHApp(
                             themeFamilyId = themeFamilyId,
                             settings = appSettings,
                             selectionPage = settingsSelectionPage,
-                            diagnostics = repository.connectionEvents.values.flatten().sortedByDescending { it.atEpochMillis }.take(80),
+                            diagnostics = remember(repository.connectionEvents.toMap()) {
+                                repository.connectionEvents.values.flatten().sortedByDescending { it.atEpochMillis }.take(80)
+                            },
                             crashLogs = repository.crashLogs,
-                            backupContent = repository.exportMetadataBackup(),
-                            biometricAvailable = biometricUnlockAvailable(context),
+                            backupContent = remember(repository.servers.toList(), repository.credentials.toList(), repository.knownHosts.toList(), repository.snippets.toList(), repository.forwards.toList(), repository.sftpBookmarks.toList()) {
+                                repository.exportMetadataBackup()
+                            },
+                            biometricAvailable = remember(context) { biometricUnlockAvailable(context) },
                             onSelectionPageChange = { settingsSelectionPage = it },
                             onThemeModeChange = {
                                 themeMode = it
@@ -1593,11 +1632,20 @@ fun ChronoSSHApp(
                                 if (imported == null) {
                                     "Host link invalid."
                                 } else {
-                                    repository.upsertServer(imported)
-                                    "Host link imported: ${imported.name}"
+                                    runCatching {
+                                        repository.upsertServer(imported)
+                                        "Host link imported: ${imported.name}"
+                                    }.getOrElse { error ->
+                                        "Host link import failed: ${error.message ?: error::class.java.simpleName}"
+                                    }
                                 }
                             },
-                            onImportOpenSshConfig = { repository.importOpenSshConfig(it) },
+                            onImportOpenSshConfig = { configText ->
+                                runCatching { repository.importOpenSshConfig(configText) }
+                                    .getOrElse { error ->
+                                        "OpenSSH import failed: ${error.message ?: error::class.java.simpleName}"
+                                    }
+                            },
                             onClearCrashLogs = { repository.clearCrashLogs() }
                         )
 
@@ -1858,6 +1906,22 @@ fun ChronoSSHApp(
                                 LaunchedEffect(serverId) {
                                     showActivityFor = null
                                 }
+                                HomeScreen(
+                                    servers = repository.servers,
+                                    snapshots = repository.snapshots,
+                                    knownHosts = repository.knownHosts,
+                                    networkMode = appSettings.serverCardNetworkMode,
+                                    diskMode = appSettings.serverCardDiskMode,
+                                    metricColorPreset = appSettings.serverMetricColorPreset,
+                                    metricColorOverrides = metricColorOverridesFrom(appSettings),
+                                    serverCardLatencyVisible = appSettings.serverCardLatencyVisible,
+                                    onAddServer = { creatingServer = true },
+                                    onTrustHost = ::reviewHostKey,
+                                    onUptimeClick = { showUptime = true },
+                                    onServerClick = { selectedServerId = it.id },
+                                    onTerminalClick = { launchConnection(it) },
+                                    onProbeClick = { probeServer(it.id) }
+                                )
                             } else {
                                 ServerActivityScreen(
                                     server = server,
@@ -1974,6 +2038,9 @@ fun ChronoSSHApp(
                                             if (selectedServerId == server.id) selectedServerId = null
                                             if (showInterfacesFor == server.id) showInterfacesFor = null
                                             if (showActivityFor == server.id) showActivityFor = null
+                                            if (portForwardFor == server.id) portForwardFor = null
+                                            if (vncViewerFor == server.id) vncViewerFor = null
+                                            if (rdpViewerFor == server.id) rdpViewerFor = null
                                             terminalWorkspaces.keys
                                                 .filter { key -> terminalWorkspaces[key]?.serverId == server.id }
                                                 .toList()
@@ -2012,7 +2079,12 @@ fun ChronoSSHApp(
                             onSelected = {
                                 selectedTab = it
                                 selectedServerId = null
+                                showUptime = false
                                 showInterfacesFor = null
+                                showActivityFor = null
+                                portForwardFor = null
+                                vncViewerFor = null
+                                rdpViewerFor = null
                                 creatingServer = false
                                 editingServerId = null
                                 hostEditorError = null
@@ -2035,6 +2107,14 @@ fun ChronoSSHApp(
     }
 
     LaunchedEffect(Unit) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            listOf("ssh-keys", "vault-shares").forEach { dirName ->
+                runCatching {
+                    val dir = java.io.File(context.applicationContext.cacheDir, dirName)
+                    if (dir.exists()) dir.listFiles()?.forEach { file -> runCatching { file.delete() } }
+                }
+            }
+        }
         repository.startAutoStartForwards()
     }
 

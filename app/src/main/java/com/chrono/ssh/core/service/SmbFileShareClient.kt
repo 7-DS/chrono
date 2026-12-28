@@ -39,9 +39,7 @@ internal object SmbTargetPolicy {
     fun from(profile: ServerProfile): SmbTarget {
         val rawStart = profile.startDirectory.ifBlank { profile.host }.trim()
         val hasSmbUrl = rawStart.startsWith("smb://", ignoreCase = true)
-        val raw = rawStart
-            .removePrefix("smb://")
-            .removePrefix("SMB://")
+        val raw = (if (hasSmbUrl) rawStart.substring(6) else rawStart)
             .replace('\\', '/')
             .trim()
         val uncHost = raw
@@ -79,10 +77,10 @@ internal object SmbTargetPolicy {
 internal class SmbFileShareClient private constructor(
     private val target: SmbTarget,
     private val password: CharArray,
-    private var client: SMBClient,
-    private var connection: Connection,
-    private var session: Session,
-    private var share: DiskShare,
+    @Volatile private var client: SMBClient,
+    @Volatile private var connection: Connection,
+    @Volatile private var session: Session,
+    @Volatile private var share: DiskShare,
     private val downloadDir: File
 ) : SftpClient {
     private val uiRoot = "/${target.share}"
@@ -120,14 +118,17 @@ internal class SmbFileShareClient private constructor(
 
     override suspend fun downloadTo(remotePath: String, localDisplayName: String, output: OutputStream, onProgress: (Float) -> Unit): TransferHandle =
         withContext(Dispatchers.IO) {
-            val file = share.openFile(
-                toSmbPath(toSharePath(remotePath)),
-                EnumSet.of(AccessMask.GENERIC_READ),
-                null,
-                SMB2ShareAccess.ALL,
-                SMB2CreateDisposition.FILE_OPEN,
-                null
-            )
+            val smbPath = toSmbPath(toSharePath(remotePath))
+            val file = withStaleShareRetry { activeShare ->
+                activeShare.openFile(
+                    smbPath,
+                    EnumSet.of(AccessMask.GENERIC_READ),
+                    null,
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OPEN,
+                    null
+                )
+            }
             file.use {
                 val total = it.fileInformation.standardInformation.endOfFile
                 it.inputStream.copyToWithProgress(output, total, onProgress)
@@ -144,39 +145,51 @@ internal class SmbFileShareClient private constructor(
 
     override suspend fun uploadFrom(localDisplayName: String, remotePath: String, totalBytes: Long, input: InputStream, onProgress: (Float) -> Unit): TransferHandle =
         withContext(Dispatchers.IO) {
-            val file = share.openFile(
-                toSmbPath(toSharePath(remotePath)),
-                EnumSet.of(AccessMask.GENERIC_WRITE),
-                EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
-                SMB2ShareAccess.ALL,
-                SMB2CreateDisposition.FILE_OVERWRITE_IF,
-                EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)
-            )
+            val smbPath = toSmbPath(toSharePath(remotePath))
+            val file = withStaleShareRetry { activeShare ->
+                activeShare.openFile(
+                    smbPath,
+                    EnumSet.of(AccessMask.GENERIC_WRITE),
+                    EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OVERWRITE_IF,
+                    EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)
+                )
+            }
             file.use { opened -> input.use { it.copyToWithProgress(opened.outputStream, totalBytes, onProgress) } }
             TransferHandle("smb-upload-${remotePath.hashCode()}-${System.currentTimeMillis()}", localDisplayName, 1f, TransferState.Complete)
         }
 
     override suspend fun rename(from: String, to: String) = withContext(Dispatchers.IO) {
-        val file = share.openFile(
-            toSmbPath(toSharePath(from)),
-            EnumSet.of(AccessMask.DELETE, AccessMask.GENERIC_READ),
-            null,
-            SMB2ShareAccess.ALL,
-            SMB2CreateDisposition.FILE_OPEN,
-            null
-        )
-        file.use { it.rename(toSmbPath(toSharePath(to))) }
+        val fromPath = toSmbPath(toSharePath(from))
+        val toPath = toSmbPath(toSharePath(to))
+        withStaleShareRetry { activeShare ->
+            val file = activeShare.openFile(
+                fromPath,
+                EnumSet.of(AccessMask.DELETE, AccessMask.GENERIC_READ),
+                null,
+                SMB2ShareAccess.ALL,
+                SMB2CreateDisposition.FILE_OPEN,
+                null
+            )
+            file.use { it.rename(toPath) }
+        }
     }
 
     override suspend fun delete(path: String) = withContext(Dispatchers.IO) {
         val smbPath = toSmbPath(toSharePath(path))
-        runCatching { share.rm(smbPath) }.getOrElse { fileError ->
-            runCatching { share.rmdir(smbPath, false) }.getOrElse { throw fileError }
+        withStaleShareRetry { activeShare ->
+            runCatching { activeShare.rm(smbPath) }.getOrElse { fileError ->
+                runCatching { activeShare.rmdir(smbPath, false) }.getOrElse { throw fileError }
+            }
         }
     }
 
     override suspend fun mkdir(path: String) = withContext(Dispatchers.IO) {
-        share.mkdir(toSmbPath(toSharePath(path)))
+        val smbPath = toSmbPath(toSharePath(path))
+        withStaleShareRetry { activeShare ->
+            activeShare.mkdir(smbPath)
+        }
     }
 
     override suspend fun chmod(path: String, mode: Int) {
@@ -184,7 +197,10 @@ internal class SmbFileShareClient private constructor(
     }
 
     override suspend fun close(): Unit = withContext(Dispatchers.IO) {
-        closeHandles()
+        synchronized(reconnectLock) {
+            closeHandles()
+            password.fill('\u0000')
+        }
         Unit
     }
 
@@ -196,19 +212,22 @@ internal class SmbFileShareClient private constructor(
     }
 
     private fun reconnectShare(): DiskShare = synchronized(reconnectLock) {
-        closeHandles()
         val nextClient = SMBClient()
-        val nextConnection = nextClient.connect(target.host, target.port)
+        var nextConnection: Connection? = null
         try {
-            val nextSession = nextConnection.authenticate(AuthenticationContext(target.username, password.copyOf(), target.domain))
-            val nextShare = nextSession.connectShare(target.share) as DiskShare
+            val conn = nextClient.connect(target.host, target.port)
+            nextConnection = conn
+            val nextSession = conn.authenticate(AuthenticationContext(target.username, password.copyOf(), target.domain))
+            val nextShare = nextSession.connectShare(target.share) as? DiskShare
+                ?: throw SshFailure.Unsupported("SMB share '${target.share}' is not a disk share.")
+            closeHandles()
             client = nextClient
-            connection = nextConnection
+            connection = conn
             session = nextSession
             share = nextShare
             nextShare
         } catch (error: Exception) {
-            runCatching { nextConnection.close() }
+            runCatching { nextConnection?.close() }
             runCatching { nextClient.close() }
             throw error
         }
@@ -237,12 +256,7 @@ internal class SmbFileShareClient private constructor(
     }
 
     private fun toSharePath(uiPath: String): String {
-        val clean = SftpPathResolver.normalize(uiPath).replace('\\', '/')
-        val withoutShare = clean
-            .removePrefix(uiRoot)
-            .removePrefix(target.share)
-            .trim('/')
-        return if (withoutShare.isBlank()) "/" else "/$withoutShare"
+        return stripSmbSharePrefix(uiPath, target.share)
     }
 
     private fun toUiPath(sharePath: String): String {
@@ -269,6 +283,18 @@ internal class SmbFileShareClient private constructor(
     }
 
     companion object {
+        internal fun stripSmbSharePrefix(uiPath: String, share: String): String {
+            val clean = SftpPathResolver.normalize(uiPath).replace('\\', '/').trim('/')
+            val shareName = share.trim('/')
+            val withoutShare = when {
+                shareName.isBlank() -> clean
+                clean.equals(shareName, ignoreCase = false) -> ""
+                clean.startsWith("$shareName/") -> clean.substring(shareName.length + 1)
+                else -> clean
+            }.trim('/')
+            return if (withoutShare.isBlank()) "/" else "/$withoutShare"
+        }
+
         suspend fun open(
             profile: ServerProfile,
             credential: Credential?,
@@ -281,14 +307,19 @@ internal class SmbFileShareClient private constructor(
             val target = SmbTargetPolicy.from(profile)
             val password = secretStore.loadSecret(credential.encryptedPayloadRef).toString(Charsets.UTF_8).toCharArray()
             val client = SMBClient()
-            val connection = client.connect(target.host, target.port)
+            var connection: Connection? = null
             try {
-                val session = connection.authenticate(AuthenticationContext(target.username, password.copyOf(), target.domain))
-                val share = session.connectShare(target.share) as DiskShare
-                SmbFileShareClient(target, password, client, connection, session, share, downloadDir.apply { mkdirs() })
+                val conn = client.connect(target.host, target.port)
+                connection = conn
+                val session = conn.authenticate(AuthenticationContext(target.username, password.copyOf(), target.domain))
+                val share = session.connectShare(target.share) as? DiskShare
+                    ?: throw SshFailure.Unsupported("SMB share '${target.share}' is not a disk share.")
+                SmbFileShareClient(target, password, client, conn, session, share, downloadDir.apply { mkdirs() })
             } catch (error: Exception) {
-                runCatching { connection.close() }
+                password.fill('\u0000')
+                runCatching { connection?.close() }
                 runCatching { client.close() }
+                if (error is SshFailure) throw error
                 throw SshFailure.Network("SMB connect failed for \\\\${target.host}\\${target.share}: ${error.message.orEmpty()}", error)
             }
         }

@@ -475,14 +475,24 @@ object PinLockPolicy {
     fun hashPin(pin: String, salt: String = newSalt()): PinHashResult {
         require(validatePin(pin) == null) { "PIN must be 6-12 digits." }
         val saltBytes = Base64.getDecoder().decode(salt)
-        val spec = PBEKeySpec(pin.toCharArray(), saltBytes, Iterations, KeyBits)
-        val bytes = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
-        return PinHashResult(Base64.getEncoder().withoutPadding().encodeToString(bytes), salt)
+        val chars = pin.toCharArray()
+        val spec = PBEKeySpec(chars, saltBytes, Iterations, KeyBits)
+        return try {
+            val bytes = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+            PinHashResult(Base64.getEncoder().withoutPadding().encodeToString(bytes), salt)
+        } finally {
+            spec.clearPassword()
+            chars.fill('\u0000')
+        }
     }
 
     fun verify(pin: String, hash: String?, salt: String?): Boolean {
         if (validatePin(pin) != null || hash.isNullOrBlank() || salt.isNullOrBlank()) return false
-        return runCatching { hashPin(pin, salt).hash == hash }.getOrDefault(false)
+        return runCatching {
+            val expected = Base64.getDecoder().decode(hash)
+            val actual = Base64.getDecoder().decode(hashPin(pin, salt).hash)
+            java.security.MessageDigest.isEqual(expected, actual)
+        }.getOrDefault(false)
     }
 
     fun persistedPinUsable(hash: String?, salt: String?): Boolean {
@@ -1587,7 +1597,6 @@ object SftpUploadFallbackPolicy {
     fun shouldTryDirectUpload(error: Throwable): Boolean {
         val lower = (error.message ?: error::class.java.simpleName).lowercase()
         return lower.contains("rename") ||
-            lower.contains("failure") ||
             lower.contains("file already exists") ||
             lower.contains("cannot overwrite") ||
             lower.contains("operation unsupported") ||

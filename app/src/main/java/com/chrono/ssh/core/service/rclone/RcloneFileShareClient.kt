@@ -56,7 +56,14 @@ internal object RclonePathPolicy {
 
     fun remotePath(remote: String, uiPath: String): String {
         val clean = normalizeUiPath(uiPath).trim('/')
-        return clean.removePrefix(remote).trimStart('/').ifBlank { "/" }
+        val prefix = remote.trim('/')
+        val stripped = when {
+            prefix.isBlank() -> clean
+            clean == prefix -> ""
+            clean.startsWith("$prefix/") -> clean.substring(prefix.length + 1)
+            else -> clean
+        }
+        return stripped.trimStart('/').ifBlank { "/" }
     }
 
     fun normalizeUiPath(path: String): String = SftpPathResolver.normalize(path).let {
@@ -103,7 +110,7 @@ internal class RcloneFileShareClient private constructor(
     override suspend fun downloadTo(remotePath: String, localDisplayName: String, output: OutputStream, onProgress: (Float) -> Unit): TransferHandle =
         withContext(Dispatchers.IO) {
             val (remote, path) = splitRemotePath(remotePath)
-            val tempDir = File(downloadDir, "stream-${System.nanoTime()}").apply { mkdirs() }
+            val tempDir = File(downloadDir, "stream-${java.util.UUID.randomUUID()}").apply { mkdirs() }
             val fileName = safeName(localDisplayName.ifBlank { path.substringAfterLast('/') })
             try {
                 client.copyFileWithProgress(remote, path, tempDir.absolutePath, fileName, onProgress)
@@ -125,7 +132,7 @@ internal class RcloneFileShareClient private constructor(
     override suspend fun uploadFrom(localDisplayName: String, remotePath: String, totalBytes: Long, input: InputStream, onProgress: (Float) -> Unit): TransferHandle =
         withContext(Dispatchers.IO) {
             val (remote, path) = splitRemotePath(remotePath)
-            val tempDir = File(downloadDir, "upload-${System.nanoTime()}").apply { mkdirs() }
+            val tempDir = File(downloadDir, "upload-${java.util.UUID.randomUUID()}").apply { mkdirs() }
             val fileName = safeName(localDisplayName)
             try {
                 File(tempDir, fileName).outputStream().use { input.copyTo(it) }
@@ -145,8 +152,7 @@ internal class RcloneFileShareClient private constructor(
 
     override suspend fun delete(path: String) = withContext(Dispatchers.IO) {
         val (remote, remotePath) = splitRemotePath(path)
-        val entry = runCatching { client.listDirectory(remote, remotePath.substringBeforeLast('/', "")) }
-            .getOrDefault(emptyList())
+        val entry = client.listDirectory(remote, remotePath.substringBeforeLast('/', ""))
             .firstOrNull { it.path.trim('/') == remotePath.trim('/') }
         if (entry?.isDir == true) client.deleteDir(remote, remotePath) else client.deleteFile(remote, remotePath)
     }
@@ -195,9 +201,13 @@ internal class RcloneFileShareClient private constructor(
 
     private fun normalizeUiPath(path: String): String = RclonePathPolicy.normalizeUiPath(path)
 
-    private fun safeName(name: String): String = name.substringAfterLast('/')
-        .ifBlank { "rclone-file" }
-        .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+    internal fun safeName(name: String): String {
+        val leaf = runCatching { SftpPathResolver.leafName(name) }.getOrNull().orEmpty()
+        val sanitized = leaf
+            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            .trim()
+        return if (sanitized.isBlank() || sanitized == "." || sanitized == "..") "rclone-file" else sanitized
+    }
 
     private suspend fun RcloneClient.copyFileWithProgress(
         srcRemote: String,
@@ -206,12 +216,27 @@ internal class RcloneFileShareClient private constructor(
         dstPath: String,
         onProgress: (Float) -> Unit
     ) {
-        resetStats()
         onProgress(0f)
         val jobId = copyFileAsync(srcRemote, srcPath, dstRemote, dstPath, transferOptions)
+        val deadlineNanos = System.nanoTime() + 30L * 60L * 1_000_000_000L
+        var consecutiveStatusErrors = 0
         while (true) {
+            if (System.nanoTime() > deadlineNanos) {
+                throw SshFailure.Network("rclone copy timed out.")
+            }
             val stats = runCatching { getStats() }.getOrNull()
-            val status = getJobStatus(jobId)
+            val status = try {
+                getJobStatus(jobId).also { consecutiveStatusErrors = 0 }
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                consecutiveStatusErrors += 1
+                if (consecutiveStatusErrors >= 5) {
+                    throw SshFailure.Network("rclone job status polling failed: ${error.message.orEmpty()}", error)
+                }
+                delay(250L)
+                continue
+            }
             onProgress(
                 when {
                     status.finished && status.success -> 1f
@@ -231,7 +256,7 @@ internal class RcloneFileShareClient private constructor(
 
     companion object {
         suspend fun open(context: Context, profile: ServerProfile, downloadDir: File): SftpClient = withContext(Dispatchers.IO) {
-            val client = RcloneClient(context)
+            val client = RcloneClient(context.applicationContext)
             client.initialize()
             RcloneFileShareClient(
                 client = client,

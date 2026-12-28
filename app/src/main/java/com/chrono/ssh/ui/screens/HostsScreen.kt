@@ -36,7 +36,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
@@ -89,6 +88,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -475,7 +475,6 @@ fun SftpBrowserScreen(
         modifier = Modifier
             .fillMaxSize()
             .statusBarsPadding()
-            .navigationBarsPadding()
             .padding(horizontal = 14.dp, vertical = 10.dp)
     ) {
         Row(
@@ -832,12 +831,14 @@ private fun forwardSharePayload(forward: PortForwardRule, servers: List<ServerPr
 }
 
 private fun shareTextLink(context: Context, subject: String, link: String) {
-    val share = Intent(Intent.ACTION_SEND).apply {
-        type = "text/plain"
-        putExtra(Intent.EXTRA_SUBJECT, subject)
-        putExtra(Intent.EXTRA_TEXT, link)
+    runCatching {
+        val share = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, subject)
+            putExtra(Intent.EXTRA_TEXT, link)
+        }
+        context.startActivity(Intent.createChooser(share, "Share $subject"))
     }
-    context.startActivity(Intent.createChooser(share, "Share $subject"))
 }
 
 private fun shareQrImage(context: Context, payload: ShareQrPayload): Result<Unit> = runCatching {
@@ -846,8 +847,12 @@ private fun shareQrImage(context: Context, payload: ShareQrPayload): Result<Unit
     val shareDir = File(context.cacheDir, "host-qr-shares").apply { mkdirs() }
     val safeId = payload.safeId.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "share" }
     val shareFile = File(shareDir, "$safeId-${System.currentTimeMillis()}.png")
-    shareFile.outputStream().use {
-        check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) { "Could not write QR image." }
+    try {
+        shareFile.outputStream().use {
+            check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) { "Could not write QR image." }
+        }
+    } finally {
+        bitmap.recycle()
     }
     val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", shareFile)
     val share = Intent(Intent.ACTION_SEND).apply {
@@ -1028,8 +1033,13 @@ private fun TransferSection(
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val browserStateKey = workspaceStateKey ?: "files"
-    var selectedServerId by remember(servers, initialServerId, browserStateKey) {
+    var selectedServerId by remember(initialServerId, browserStateKey) {
         mutableStateOf(initialServerId?.takeIf { id -> servers.any { it.id == id } })
+    }
+    LaunchedEffect(servers) {
+        if (selectedServerId != null && servers.none { it.id == selectedServerId }) {
+            selectedServerId = null
+        }
     }
     var currentPath by remember(browserStateKey, selectedServerId) {
         val server = servers.firstOrNull { it.id == selectedServerId }
@@ -1043,6 +1053,7 @@ private fun TransferSection(
     var lastLoadedPath by remember(browserStateKey, selectedServerId) { mutableStateOf("") }
     var pathBackStack by remember(browserStateKey, selectedServerId) { mutableStateOf<List<String>>(emptyList()) }
     var activeOperation by remember(browserStateKey, selectedServerId) { mutableStateOf<String?>(null) }
+    var openPathRequestSerial by remember(browserStateKey, selectedServerId) { mutableIntStateOf(0) }
     var sortMode by remember(browserStateKey, selectedServerId, defaultSortMode) { mutableStateOf(defaultSortMode) }
     var sortDescending by remember(browserStateKey, selectedServerId, defaultSortDescending) { mutableStateOf(defaultSortDescending) }
     var showHiddenFiles by remember(browserStateKey, selectedServerId, showHiddenByDefault) { mutableStateOf(showHiddenByDefault) }
@@ -1729,6 +1740,8 @@ private fun TransferSection(
         }
         browserStatus = "Opening ${requestedPath.ifBlank { "." }}"
         activeOperation = "Opening ${requestedPath.ifBlank { "." }}"
+        val requestSerial = openPathRequestSerial + 1
+        openPathRequestSerial = requestSerial
         scope.launch {
                 val previousPath = lastLoadedPath
                 val previousEntries = entries
@@ -1791,6 +1804,7 @@ private fun TransferSection(
                         throw firstError
                     }
                 }
+                if (requestSerial != openPathRequestSerial) return@launch
                 currentPath = loadedPath
                 if (recordHistory && previousPath.isNotBlank() && previousPath != loadedPath) {
                     pathBackStack = (pathBackStack + previousPath).takeLast(64)
@@ -1801,6 +1815,8 @@ private fun TransferSection(
                 entries = sortedEntries(listed)
                 browserStatus = "${entries.size} item(s) · $currentPath"
             } catch (error: Exception) {
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                if (requestSerial != openPathRequestSerial) return@launch
                 if (error.requiresSftpPrivateKeyPassphrase()) {
                     pendingPassphrase = PendingSftpPassphrase(server, requestedPath, allowFallback)
                     sftpPassphrase = ""
@@ -1823,7 +1839,7 @@ private fun TransferSection(
                 entries = recovery.entries
                 if (dropClient) runCatching { failedClient?.close() }
                 browserStatus = sftpErrorMessage("Open", error, requestedPath)
-                if (failedBeforeConnect) browserStateKey.takeIf { it != "files" }?.let(onSftpWorkspaceFailed)
+                if (failedBeforeConnect) { /* Keep browser open so user can inspect error and retry */ }
             } finally {
                 activeOperation = null
             }
@@ -1999,7 +2015,6 @@ private fun TransferSection(
                 activeRuntime.clientServerId = null
                 browserStatus = "SFTP connection closed. Reconnect to continue."
                 runCatching { client.close() }
-                browserStateKey.takeIf { it != "files" }?.let(onSftpWorkspaceFailed)
             }
         }
     }
@@ -4059,7 +4074,7 @@ private fun CredentialsSection(
     var vaultFilter by remember { mutableStateOf(CredentialVaultFilter.All) }
     val allCredentials = remember(credentials) { visibleCredentialsForVault(credentials, CredentialVaultFilter.All) }
     val visibleCredentials = remember(credentials, vaultFilter) { visibleCredentialsForVault(credentials, vaultFilter) }
-    var selectedCredential by remember(preselectedCredentialId, allCredentials) {
+    var selectedCredential by remember(preselectedCredentialId) {
         mutableStateOf(preselectedCredentialId?.let { id -> allCredentials.firstOrNull { it.id == id } })
     }
     var revealedPayload by remember { mutableStateOf<String?>(null) }
@@ -4118,16 +4133,24 @@ private fun CredentialsSection(
     fun shareSecret(credential: Credential) {
         val policy = VaultSecretExportPolicy.policyFor(credential, VaultSecretAction.Share)
         loadPayload(credential) { payload ->
-            val shareDir = File(context.cacheDir, "vault-shares").apply { mkdirs() }
-            val shareFile = File(shareDir, policy.fileName).apply { writeText(payload, Charsets.UTF_8) }
-            val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", shareFile)
-            val share = Intent(Intent.ACTION_SEND).apply {
-                type = policy.mimeType
-                putExtra(Intent.EXTRA_SUBJECT, credential.label)
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            scope.launch {
+                runCatching {
+                    val shareFile = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        val shareDir = File(context.cacheDir, "vault-shares").apply { mkdirs() }
+                        File(shareDir, policy.fileName).apply { writeText(payload, Charsets.UTF_8) }
+                    }
+                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", shareFile)
+                    val share = Intent(Intent.ACTION_SEND).apply {
+                        type = policy.mimeType
+                        putExtra(Intent.EXTRA_SUBJECT, credential.label)
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(Intent.createChooser(share, "Share ${credential.label}"))
+                }.onFailure { error ->
+                    payloadError = "Share failed: ${error.message ?: error::class.java.simpleName}"
+                }
             }
-            context.startActivity(Intent.createChooser(share, "Share ${credential.label}"))
         }
     }
 
@@ -5349,7 +5372,10 @@ private fun SnippetEditorPage(
     var autoRun by remember(initial.id) { mutableStateOf(initial.autoRun) }
     var tags by remember(initial.id) { mutableStateOf(initial.tags.joinToString(", ")) }
     var variables by remember(initial.id) { mutableStateOf(initial.variables.joinToString(", ")) }
-    var serverScope by remember(initial.id, servers) { mutableStateOf(initial.serverScope?.takeIf { id -> servers.any { it.id == id } }) }
+    var serverScope by remember(initial.id) { mutableStateOf(initial.serverScope?.takeIf { id -> servers.any { it.id == id } }) }
+    LaunchedEffect(servers) {
+        if (serverScope != null && servers.none { it.id == serverScope }) serverScope = null
+    }
     var error by remember(initial.id) { mutableStateOf<String?>(null) }
     val draft = Snippet(
         id = initial.id,
@@ -5583,7 +5609,6 @@ fun PortForwardPage(
         modifier = Modifier
             .fillMaxSize()
             .statusBarsPadding()
-            .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 10.dp)
     ) {
@@ -5654,8 +5679,13 @@ internal fun ForwardEditorPage(
     onDismiss: () -> Unit,
     onSave: (PortForwardRule) -> Unit
 ) {
-    var selectedServerId by remember(initial.id, servers) {
+    var selectedServerId by remember(initial.id) {
         mutableStateOf(initial.serverId.takeIf { id -> servers.any { it.id == id } } ?: servers.firstOrNull()?.id.orEmpty())
+    }
+    LaunchedEffect(servers) {
+        if (selectedServerId.isNotBlank() && servers.none { it.id == selectedServerId }) {
+            selectedServerId = servers.firstOrNull()?.id.orEmpty()
+        }
     }
     var localHost by remember(initial.id) { mutableStateOf(initial.localHost.ifBlank { "127.0.0.1" }) }
     var localPort by remember(initial.id) { mutableStateOf(initial.localPort.takeIf { it > 0 }?.toString() ?: "8080") }

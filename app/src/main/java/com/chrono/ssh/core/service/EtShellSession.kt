@@ -9,6 +9,7 @@ import kotlinx.coroutines.withContext
 import sh.haven.et.EtLogger
 import sh.haven.et.transport.EtTransport
 import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
@@ -24,7 +25,7 @@ class EtShellSession(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val closed = AtomicBoolean(false)
     private val transcript = StringBuilder()
-    private var outputSink: (ByteArray) -> Unit = {}
+    @Volatile private var outputSink: (ByteArray) -> Unit = {}
     @Volatile private var closeHandler: () -> Unit = {}
     private val transport = EtTransport(
         serverHost = bootstrap.serverHost,
@@ -34,7 +35,9 @@ class EtShellSession(
         onOutput = { bytes, offset, length ->
             if (!closed.get()) {
                 val chunk = bytes.copyOfRange(offset, offset + length)
-                transcript.append(chunk.toString(StandardCharsets.UTF_8))
+                synchronized(transcript) {
+                    appendBoundedTranscript(transcript, chunk.toString(StandardCharsets.UTF_8))
+                }
                 outputSink(chunk)
             }
         },
@@ -61,7 +64,7 @@ class EtShellSession(
     }
 
     override val transcriptPreview: String
-        get() = transcript.toString().takeLast(1200)
+        get() = synchronized(transcript) { transcript.toString().takeLast(1200) }
     override val isConnected: Boolean get() = !closed.get()
 
     override suspend fun execute(command: String, timeoutSeconds: Long): CommandResult {
@@ -152,10 +155,14 @@ internal object EtBootstrapFailure {
 internal data class EtBootstrapProposal(val clientId: String, val passkey: String) {
     companion object {
         private const val chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+        private val secureRandom = SecureRandom()
 
-        fun create(random: Random = Random.Default): EtBootstrapProposal {
+        fun create(random: Random? = null): EtBootstrapProposal {
             fun token(length: Int) = buildString(length) {
-                repeat(length) { append(chars[random.nextInt(chars.length)]) }
+                repeat(length) {
+                    val idx = random?.nextInt(chars.length) ?: secureRandom.nextInt(chars.length)
+                    append(chars[idx])
+                }
             }
             return EtBootstrapProposal("XXX" + token(13), token(32))
         }

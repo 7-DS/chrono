@@ -15,47 +15,43 @@ class UserStream {
         data class Resize(val width: Int, val height: Int) : Action()
     }
 
-    private val actions = mutableListOf<Action>()
+    private val actions = ArrayDeque<Action>()
+    private var baseNum = 0L
 
     val size: Long
-        get() = synchronized(this) { actions.size.toLong() }
+        get() = synchronized(this) { baseNum + actions.size.toLong() }
 
     fun pushKeystroke(bytes: ByteArray) {
         synchronized(this) {
             // Each byte is a separate UserEvent, matching mosh's C++ client behavior
             for (b in bytes) {
-                actions.add(Action.Keystroke(byteArrayOf(b)))
+                actions.addLast(Action.Keystroke(byteArrayOf(b)))
             }
         }
     }
 
     fun pushResize(width: Int, height: Int) {
         synchronized(this) {
-            actions.add(Action.Resize(width, height))
+            actions.addLast(Action.Resize(width, height))
+        }
+    }
+
+    fun pruneAcked(ackedNum: Long) {
+        synchronized(this) {
+            val drop = (ackedNum - baseNum).coerceIn(0L, actions.size.toLong()).toInt()
+            repeat(drop) { actions.removeFirst() }
+            baseNum += drop.toLong()
         }
     }
 
     /**
      * Compute serialized UserMessage diff from state [oldNum] to current state.
-     *
-     * Consecutive [Action.Keystroke] actions are coalesced into a single
-     * `Keystroke` Instruction whose `keys` field contains all their bytes
-     * concatenated, matching upstream mosh-client's `UserStream::diff_from`
-     * in `src/statesync/user.cc`. This is load-bearing for correctness of
-     * multi-byte escape sequences: without it, each byte of `ESC O A`
-     * (application-mode cursor up) would land in its own Instruction, and
-     * mosh-server would write each byte to the pty in a separate `write()`
-     * call. ncurses-based apps such as Mutt use a short ESC-timeout
-     * (~50 ms) to distinguish a bare ESC from the start of an escape
-     * sequence, and microsecond-scale inter-byte gaps can still cause the
-     * parser to split the sequence under load — the user sees "key is not
-     * bound" for arrow keys (GlassOnTin/Haven#73).
      */
     fun diffFrom(oldNum: Long): ByteArray {
         synchronized(this) {
-            val fromIdx = oldNum.toInt().coerceIn(0, actions.size)
+            val fromIdx = (oldNum - baseNum).coerceIn(0L, actions.size.toLong()).toInt()
             val newActions = if (fromIdx < actions.size) {
-                actions.subList(fromIdx, actions.size).toList()
+                actions.drop(fromIdx)
             } else {
                 emptyList()
             }
@@ -67,8 +63,6 @@ class UserStream {
                 val inst = Userinput.Instruction.newBuilder()
                 when (action) {
                     is Action.Keystroke -> {
-                        // Walk forward collecting every consecutive Keystroke
-                        // into one byte buffer, then emit a single Instruction.
                         val buf = java.io.ByteArrayOutputStream()
                         var j = i
                         while (j < newActions.size && newActions[j] is Action.Keystroke) {

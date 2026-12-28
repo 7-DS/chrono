@@ -55,7 +55,8 @@ object RcloneConfigParser {
 
             if (line.startsWith("[") && line.endsWith("]")) {
                 flush()
-                name = line.substring(1, line.length - 1).trim()
+                val sectionName = line.substring(1, line.length - 1).trim()
+                name = sectionName.takeIf { it.isNotEmpty() }
                 continue
             }
 

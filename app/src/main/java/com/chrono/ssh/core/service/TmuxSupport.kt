@@ -7,6 +7,9 @@ object TmuxCommandBuilder {
 
     fun escapeArg(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
+    internal fun escapeBin(bin: String): String =
+        if (bin.isNotBlank() && bin.matches(Regex("[A-Za-z0-9._/+:-]+"))) bin else escapeArg(bin)
+
     private fun exactTarget(sessionName: String, windowIndex: Int? = null): String {
         val target = windowIndex?.let { "$sessionName:$it" } ?: sessionName
         return "=$target"
@@ -19,32 +22,33 @@ object TmuxCommandBuilder {
         interactiveAttachExistingCommand(sessionName, windowIndex, tmuxBin)
 
     fun newSession(sessionName: String, tmuxBin: String = "tmux"): String =
-        "$UTF8_ENV $tmuxBin new-session -s ${escapeArg(sessionName)}"
+        "$UTF8_ENV ${escapeBin(tmuxBin)} new-session -s ${escapeArg(sessionName)}"
 
     fun newSessionOrAttach(sessionName: String, tmuxBin: String = "tmux"): String =
-        "if [ -n \"\$TMUX\" ]; then $UTF8_ENV $tmuxBin switch-client -t ${escapeArg(exactTarget(sessionName))}; else exec $UTF8_ENV $tmuxBin new-session -A -s ${escapeArg(sessionName)}; fi"
+        "if [ -n \"\$TMUX\" ]; then $UTF8_ENV ${escapeBin(tmuxBin)} switch-client -t ${escapeArg(exactTarget(sessionName))}; else exec $UTF8_ENV ${escapeBin(tmuxBin)} new-session -A -s ${escapeArg(sessionName)}; fi"
 
     fun killSession(sessionName: String, tmuxBin: String = "tmux"): String =
-        "$UTF8_ENV $tmuxBin kill-session -t ${escapeArg(sessionName)}"
+        "$UTF8_ENV ${escapeBin(tmuxBin)} kill-session -t ${escapeArg(sessionName)}"
 
     fun listSessionsCmd(tmuxBin: String = "tmux"): String =
-        "$UTF8_ENV $tmuxBin list-sessions -F \"#{session_name}|#{session_windows}|#{session_attached}|#{session_created_string}|#{session_last_attached_time}\""
+        "$UTF8_ENV ${escapeBin(tmuxBin)} list-sessions -F \"#{session_name}|#{session_windows}|#{session_attached}|#{session_created_string}|#{session_last_attached_time}\""
 
     fun listWindows(sessionName: String, tmuxBin: String = "tmux"): String =
-        "$UTF8_ENV $tmuxBin list-windows -t ${escapeArg(sessionName)} -F \"#{window_index}|#{window_name}|#{window_active}|#{pane_active}|#{window_activity}\""
+        "$UTF8_ENV ${escapeBin(tmuxBin)} list-windows -t ${escapeArg(sessionName)} -F \"#{window_index}|#{window_name}|#{window_active}|#{pane_active}|#{window_activity}\""
 
     fun listClients(tmuxBin: String = "tmux"): String =
-        "$UTF8_ENV $tmuxBin list-clients -F \"#{client_tty}|#{client_session}|#{window_index}|#{client_activity}\""
+        "$UTF8_ENV ${escapeBin(tmuxBin)} list-clients -F \"#{client_tty}|#{client_session}|#{window_index}|#{client_activity}\""
 
     fun switchClient(clientTty: String, target: String, tmuxBin: String = "tmux"): String =
-        "$UTF8_ENV $tmuxBin switch-client -c ${escapeArg(clientTty)} -t ${escapeArg(target)}"
+        "$UTF8_ENV ${escapeBin(tmuxBin)} switch-client -c ${escapeArg(clientTty)} -t ${escapeArg(target)}"
 
     private fun interactiveAttachExistingCommand(sessionName: String, windowIndex: Int?, tmuxBin: String): String {
         val target = windowIndex?.let { "$sessionName:$it" } ?: sessionName
         val quotedTarget = escapeArg(target)
         val quotedExactTarget = escapeArg(exactTarget(sessionName, windowIndex))
-        return "if [ -n \"\$TMUX\" ]; then $UTF8_ENV $tmuxBin switch-client -t $quotedExactTarget; " +
-            "elif $UTF8_ENV $tmuxBin has-session -t $quotedExactTarget 2>/dev/null; then exec $UTF8_ENV $tmuxBin attach-session -t $quotedExactTarget; " +
+        val quotedBin = escapeBin(tmuxBin)
+        return "if [ -n \"\$TMUX\" ]; then $UTF8_ENV $quotedBin switch-client -t $quotedExactTarget; " +
+            "elif $UTF8_ENV $quotedBin has-session -t $quotedExactTarget 2>/dev/null; then exec $UTF8_ENV $quotedBin attach-session -t $quotedExactTarget; " +
             "else printf 'tmux session %s is no longer available\\n' $quotedTarget; exec \"\${SHELL:-/bin/sh}\" -l; fi"
     }
 }
@@ -89,10 +93,10 @@ object TerminalSessionRestoreCommandBuilder {
     private const val UTF8_ENV = "env LANG='en_US.UTF-8' LC_CTYPE='en_US.UTF-8' LC_ALL='en_US.UTF-8'"
 
     fun zellijAttachOrCreate(sessionName: String, zellijBin: String = "zellij"): String =
-        "exec $UTF8_ENV $zellijBin attach ${TmuxCommandBuilder.escapeArg(sessionName)} --create"
+        "exec $UTF8_ENV ${TmuxCommandBuilder.escapeBin(zellijBin)} attach ${TmuxCommandBuilder.escapeArg(sessionName)} --create"
 
     fun screenAttachOrCreate(sessionName: String, screenBin: String = "screen"): String =
-        "exec $UTF8_ENV $screenBin -xRR ${TmuxCommandBuilder.escapeArg(sessionName)}"
+        "exec $UTF8_ENV ${TmuxCommandBuilder.escapeBin(screenBin)} -xRR ${TmuxCommandBuilder.escapeArg(sessionName)}"
 }
 
 data class TmuxSessionInfo(

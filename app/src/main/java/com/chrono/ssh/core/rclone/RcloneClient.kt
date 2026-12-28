@@ -13,12 +13,14 @@ private const val TAG = "RcloneClient"
  * High-level Kotlin API over rclone's RC (Remote Control) JSON-RPC interface.
  * All methods are blocking and should be called from a background thread.
  */
-class RcloneClient(private val context: Context) {
-    private var initialized = false
+class RcloneClient(context: Context) {
+    private val appContext = context.applicationContext
+    private val initLock = Any()
+    @Volatile private var initialized = false
     /** Initialize the rclone library. Safe to call multiple times. */
-    fun initialize() {
-        if (initialized) return
-        val configDir = File(context.filesDir, "rclone")
+    fun initialize() = synchronized(initLock) {
+        if (initialized) return@synchronized
+        val configDir = File(appContext.filesDir, "rclone")
         configDir.mkdirs()
         val configPath = File(configDir, "rclone.conf").absolutePath
         RcloneBridge.initialize(configPath)
@@ -26,8 +28,8 @@ class RcloneClient(private val context: Context) {
         Log.d(TAG, "Initialized with config: $configPath")
     }
     /** Shut down the rclone library. */
-    fun shutdown() {
-        if (!initialized) return
+    fun shutdown() = synchronized(initLock) {
+        if (!initialized) return@synchronized
         RcloneBridge.shutdown()
         initialized = false
     }
@@ -60,7 +62,6 @@ class RcloneClient(private val context: Context) {
     /** Restart rclone against the current config, unlock it, then dump decrypted config JSON. */
     fun unlockAndDumpConfigJson(configPassword: String): String {
         shutdown()
-        RcloneBridge.shutdown()
         initialize()
         unlockConfig(configPassword)
         return dumpConfigJson()
@@ -285,7 +286,11 @@ class RcloneClient(private val context: Context) {
         return DirectorySize(count = list.length().toLong(), bytes = totalBytes)
     }
     // ── Remote capabilities ────────────────────────────────────────────
-    private val capabilitiesCache = mutableMapOf<String, RemoteCapabilities>()
+    private val capabilitiesCache = java.util.concurrent.ConcurrentHashMap<String, RemoteCapabilities>()
+    /** Clear cached capabilities for one or all remotes. */
+    fun invalidateCapabilities(remote: String? = null) {
+        if (remote == null) capabilitiesCache.clear() else capabilitiesCache.remove(remote)
+    }
     /** Query what features a remote supports. Cached per remote name. */
     fun getCapabilities(remote: String): RemoteCapabilities {
         capabilitiesCache[remote]?.let { return it }
@@ -448,7 +453,7 @@ class RcloneClient(private val context: Context) {
         if (!initialized) return null
         val result = RcloneBridge.mediaServerStatus()
         if (!result.isOk) return null
-        val json = JSONObject(result.output)
+        val json = runCatching { JSONObject(result.output) }.getOrNull() ?: return null
         val port = json.optInt("port", 0)
         if (port == 0) return null
         val running = json.optString("remote", "")

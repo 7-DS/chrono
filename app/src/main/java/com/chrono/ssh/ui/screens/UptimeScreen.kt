@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -55,7 +54,6 @@ fun UptimeScreen(
         modifier = Modifier
             .fillMaxSize()
             .statusBarsPadding()
-            .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 18.dp, vertical = 12.dp)
     ) {
@@ -303,29 +301,42 @@ private fun uptimeSamples(
         .sortedBy { it.collectedAtEpochMillis }
 }
 
-internal fun uptimeBuckets(samples: List<MetricSnapshot>): List<UptimeBucketStatus> {
+internal fun uptimeBuckets(
+    samples: List<MetricSnapshot>,
+    nowEpochMillis: Long = System.currentTimeMillis()
+): List<UptimeBucketStatus> {
     if (samples.isEmpty()) return List(48) { UptimeBucketStatus.NoData }
     val sorted = samples.sortedBy { it.collectedAtEpochMillis }
-    val now = sorted.last().collectedAtEpochMillis
-    val windowStart = now - UptimeWindow24hMillis
+    val windowStart = nowEpochMillis - UptimeWindow24hMillis
     return List(48) { index ->
         val bucketEnd = windowStart + ((index + 1) * UptimeBucketMillis)
-        when (sorted.lastOrNull { it.collectedAtEpochMillis <= bucketEnd }?.status) {
-            ServerStatus.Online -> UptimeBucketStatus.Up
-            ServerStatus.Offline -> UptimeBucketStatus.Down
-            ServerStatus.Unknown,
-            ServerStatus.Connecting -> UptimeBucketStatus.Unverified
-            null -> UptimeBucketStatus.NoData
+        if (bucketEnd < sorted.first().collectedAtEpochMillis) {
+            UptimeBucketStatus.NoData
+        } else {
+            val latest = sorted.lastOrNull { it.collectedAtEpochMillis <= bucketEnd }
+            if (latest == null || bucketEnd - latest.collectedAtEpochMillis > UptimeWindow24hMillis) {
+                UptimeBucketStatus.NoData
+            } else {
+                when (latest.status) {
+                    ServerStatus.Online -> UptimeBucketStatus.Up
+                    ServerStatus.Offline -> UptimeBucketStatus.Down
+                    ServerStatus.Unknown,
+                    ServerStatus.Connecting -> UptimeBucketStatus.Unverified
+                }
+            }
         }
     }
 }
 
-internal fun uptimePercent(samples: List<MetricSnapshot>, windowMillis: Long): Double? {
+internal fun uptimePercent(
+    samples: List<MetricSnapshot>,
+    windowMillis: Long,
+    nowEpochMillis: Long = System.currentTimeMillis()
+): Double? {
     if (samples.isEmpty()) return null
-    val now = samples.maxOf { it.collectedAtEpochMillis }
-    val windowStart = now - windowMillis
+    val windowStart = nowEpochMillis - windowMillis
     val verified = samples.filter {
-        it.collectedAtEpochMillis >= windowStart &&
+        it.collectedAtEpochMillis in windowStart..nowEpochMillis &&
             (it.status == ServerStatus.Online || it.status == ServerStatus.Offline)
     }
     if (verified.isEmpty()) return null

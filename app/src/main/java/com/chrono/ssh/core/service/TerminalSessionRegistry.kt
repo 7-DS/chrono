@@ -20,13 +20,19 @@ object TerminalSessionRegistry {
         publishActiveCount()
     }
 
-    fun session(workspaceId: String): SshSession? = sessions[workspaceId]?.also { record ->
-        if (!record.session.isConnected) {
-            detach(workspaceId, record.session)
-            return null
+    fun session(workspaceId: String): SshSession? {
+        var removed = false
+        val updated = sessions.computeIfPresent(workspaceId) { _, record ->
+            if (!record.session.isConnected) {
+                removed = true
+                null
+            } else {
+                record.copy(lastSeenEpochMillis = System.currentTimeMillis())
+            }
         }
-        sessions[workspaceId] = record.copy(lastSeenEpochMillis = System.currentTimeMillis())
-    }?.session
+        if (removed) publishActiveCount()
+        return updated?.session
+    }
 
     fun snapshots(): List<TerminalSessionRegistrySnapshot> {
         pruneDisconnectedSessions()
@@ -72,12 +78,15 @@ object TerminalSessionRegistry {
     }
 
     private fun pruneDisconnectedSessions() {
-        val staleKeys = sessions.entries
-            .filterNot { it.value.session.isConnected }
-            .map { it.key }
-        if (staleKeys.isEmpty()) return
-        staleKeys.forEach { sessions.remove(it) }
-        publishActiveCount()
+        var removedAny = false
+        sessions.entries.forEach { entry ->
+            if (!entry.value.session.isConnected) {
+                if (sessions.remove(entry.key, entry.value)) {
+                    removedAny = true
+                }
+            }
+        }
+        if (removedAny) publishActiveCount()
     }
 }
 

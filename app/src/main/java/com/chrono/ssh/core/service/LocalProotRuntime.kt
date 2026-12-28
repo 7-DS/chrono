@@ -123,12 +123,24 @@ object LocalProotRuntime {
             File(payloadRoot, "etc").mkdirs()
             File(payloadRoot, "etc/resolv.conf").takeIf { !it.exists() }?.writeText("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
             File(payloadRoot, ReadyMarker).writeText("ready\n")
-            rootfs.deleteRecursively()
+            val backup = if (rootfs.exists()) File(rootfs.parentFile, "$safeDistroId.backup-${System.currentTimeMillis()}") else null
             rootfs.parentFile?.mkdirs()
-            if (!payloadRoot.renameTo(rootfs)) {
-                payloadRoot.copyRecursively(rootfs, overwrite = true)
-                payloadRoot.deleteRecursively()
+            if (backup != null && !rootfs.renameTo(backup)) {
+                backup.deleteRecursively()
+                error("Could not stage backup of existing PRoot rootfs.")
             }
+            val installed = runCatching {
+                if (!payloadRoot.renameTo(rootfs)) {
+                    payloadRoot.copyRecursively(rootfs, overwrite = true)
+                    payloadRoot.deleteRecursively()
+                }
+            }
+            if (installed.isFailure) {
+                rootfs.deleteRecursively()
+                backup?.renameTo(rootfs)
+                throw installed.exceptionOrNull()!!
+            }
+            backup?.deleteRecursively()
         }.onFailure { failure ->
             staging.deleteRecursively()
             throw failure
@@ -145,29 +157,33 @@ object LocalProotRuntime {
         require(entry in RootfsCatalog) { "Unknown PRoot catalog entry." }
         val cacheFile = File(context.cacheDir, "proot-${entry.id}.tar.gz")
         cacheFile.parentFile?.mkdirs()
-        cacheFile.outputStream().use { output ->
-            val connection = URL(entry.url).openConnection()
-            connection.connectTimeout = 15_000
-            connection.readTimeout = 60_000
-            val expectedBytes = connection.contentLengthLong.takeIf { it > 0 } ?: entry.sizeBytes
-            connection.getInputStream().use { input ->
-                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                var copied = 0L
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    output.write(buffer, 0, read)
-                    copied += read
-                    if (expectedBytes > 0L) onProgress((copied.toFloat() / expectedBytes.toFloat()).coerceIn(0f, 0.95f))
+        try {
+            cacheFile.outputStream().use { output ->
+                val connection = URL(entry.url).openConnection()
+                connection.connectTimeout = 15_000
+                connection.readTimeout = 60_000
+                val expectedBytes = connection.contentLengthLong.takeIf { it > 0 } ?: entry.sizeBytes
+                connection.getInputStream().use { input ->
+                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                    var copied = 0L
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        output.write(buffer, 0, read)
+                        copied += read
+                        if (expectedBytes > 0L) onProgress((copied.toFloat() / expectedBytes.toFloat()).coerceIn(0f, 0.95f))
+                    }
                 }
             }
-        }
-        val digest = cacheFile.sha256Hex()
-        check(digest.equals(entry.sha256, ignoreCase = true)) {
-            "Rootfs checksum mismatch for ${entry.label} ${entry.arch}."
-        }
-        return cacheFile.inputStream().use { input ->
-            installRootfsArchive(context, cacheFile.name, input, entry.id).also { onProgress(1f) }
+            val digest = cacheFile.sha256Hex()
+            check(digest.equals(entry.sha256, ignoreCase = true)) {
+                "Rootfs checksum mismatch for ${entry.label} ${entry.arch}."
+            }
+            return cacheFile.inputStream().use { input ->
+                installRootfsArchive(context, cacheFile.name, input, entry.id).also { onProgress(1f) }
+            }
+        } finally {
+            runCatching { cacheFile.delete() }
         }
     }
 
@@ -251,8 +267,9 @@ object LocalProotRuntime {
         return if (lower.endsWith(".gz") || lower.endsWith(".tgz")) GZIPInputStream(buffered) else buffered
     }
 
-    private fun extractTar(input: InputStream, target: File) {
+    internal fun extractTar(input: InputStream, target: File) {
         val header = ByteArray(512)
+        val canonicalRoot = target.canonicalFile
         while (true) {
             val read = input.readFullBlock(header)
             if (read == 0 || header.all { it == 0.toByte() }) return
@@ -261,20 +278,32 @@ object LocalProotRuntime {
             val prefix = tarString(header, 345, 155)
             val path = listOf(prefix, name).filter { it.isNotBlank() }.joinToString("/")
             val size = tarOctal(header, 124, 12)
+            require(size >= 0L) { "Negative tar entry size for $path" }
             val mode = tarOctal(header, 100, 8).toInt()
             val type = header[156].toInt().toChar()
             val linkTarget = tarString(header, 157, 100)
-            val output = safeOutputFile(target, path)
             when (type) {
-                '5' -> output.mkdirs()
+                'x', 'g', 'L', 'K' -> {
+                    input.skipExactly(size)
+                }
+                '5' -> {
+                    val output = safeOutputFile(canonicalRoot, path)
+                    output.mkdirs()
+                }
                 '2' -> {
+                    val output = safeOutputFile(canonicalRoot, path)
+                    validateSymlinkTarget(canonicalRoot, output, linkTarget)
                     output.parentFile?.mkdirs()
                     runCatching { Os.symlink(linkTarget, output.absolutePath) }
                 }
-                else -> {
+                '0', '\u0000' -> {
+                    val output = safeOutputFile(canonicalRoot, path)
                     output.parentFile?.mkdirs()
                     output.outputStream().use { out -> input.copyExactly(out, size) }
                     output.applyMode(mode)
+                }
+                else -> {
+                    error("Unsupported tar entry type '$type' for $path")
                 }
             }
             val padding = (512 - (size % 512)) % 512
@@ -282,12 +311,32 @@ object LocalProotRuntime {
         }
     }
 
-    private fun safeOutputFile(root: File, path: String): File {
+    internal fun safeOutputFile(root: File, path: String): File {
+        val canonicalRoot = root.canonicalFile
         val normalized = path.removePrefix("./")
         require(normalized.isNotBlank() && !normalized.startsWith("/") && !normalized.split('/').contains("..")) {
             "Unsafe tar entry: $path"
         }
-        return File(root, normalized)
+        val candidate = File(canonicalRoot, normalized)
+        val canonicalCandidate = candidate.canonicalFile
+        val rootPrefix = canonicalRoot.path.trimEnd(File.separatorChar) + File.separator
+        require(canonicalCandidate.path == canonicalRoot.path || canonicalCandidate.path.startsWith(rootPrefix)) {
+            "Tar entry escapes extraction root: $path"
+        }
+        return candidate
+    }
+
+    internal fun validateSymlinkTarget(canonicalRoot: File, linkFile: File, linkTarget: String) {
+        require(linkTarget.isNotBlank()) { "Empty symlink target for ${linkFile.name}" }
+        val resolved = if (linkTarget.startsWith("/")) {
+            File(canonicalRoot, linkTarget.trimStart('/'))
+        } else {
+            File(linkFile.parentFile ?: canonicalRoot, linkTarget)
+        }.canonicalFile
+        val rootPrefix = canonicalRoot.path.trimEnd(File.separatorChar) + File.separator
+        require(resolved.path == canonicalRoot.path || resolved.path.startsWith(rootPrefix)) {
+            "Symlink target escapes extraction root: $linkTarget"
+        }
     }
 
     private fun String.safeRootfsName(): String =
@@ -313,7 +362,9 @@ object LocalProotRuntime {
 
     private fun tarOctal(header: ByteArray, offset: Int, length: Int): Long {
         val raw = tarString(header, offset, length).trim()
-        return raw.ifBlank { "0" }.toLong(8)
+        val parsed = raw.ifBlank { "0" }.toLong(8)
+        require(parsed >= 0L) { "Negative octal field in tar header." }
+        return parsed
     }
 
     private fun InputStream.readFullBlock(buffer: ByteArray): Int {
@@ -351,7 +402,7 @@ object LocalProotRuntime {
     }
 
     private fun File.applyMode(mode: Int) {
-        setReadable(true, false)
+        setReadable(true, true)
         setWritable(mode and 0b010_000_000 != 0, true)
         setExecutable(mode and 0b001_001_001 != 0, false)
     }

@@ -120,6 +120,15 @@ object OpenSshConfigParser {
 
     private fun parseListenSpec(value: String): ListenSpec? {
         val clean = value.trim()
+        if (clean.startsWith("[")) {
+            val closeIdx = clean.indexOf(']')
+            if (closeIdx <= 1) return null
+            val host = clean.substring(1, closeIdx)
+            val rest = clean.substring(closeIdx + 1)
+            if (!rest.startsWith(":")) return null
+            val port = rest.substring(1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+            return ListenSpec(host.ifBlank { "127.0.0.1" }, port)
+        }
         val host = clean.substringBeforeLast(':', missingDelimiterValue = "127.0.0.1")
         val portText = clean.substringAfterLast(':')
         val port = portText.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
@@ -128,6 +137,14 @@ object OpenSshConfigParser {
 
     private fun parseTargetSpec(value: String): TargetSpec? {
         val clean = value.trim()
+        if (clean.startsWith("[")) {
+            val closeIdx = clean.indexOf(']')
+            if (closeIdx <= 1) return null
+            val host = clean.substring(1, closeIdx)
+            val rest = clean.substring(closeIdx + 1)
+            if (!rest.startsWith(":")) return null
+            return parseHostPort(host, rest.substring(1))
+        }
         if (!clean.contains(':')) return null
         return parseHostPort(clean.substringBeforeLast(':'), clean.substringAfterLast(':'))
     }

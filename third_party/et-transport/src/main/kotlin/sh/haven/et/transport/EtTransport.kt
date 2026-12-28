@@ -51,12 +51,13 @@ class EtTransport(
 
     @Volatile
     private var closed = false
+    private val started = java.util.concurrent.atomic.AtomicBoolean(false)
 
-    private var socket: Socket? = null
-    private var outputStream: OutputStream? = null
-    private var readJob: Job? = null
-    private var writer: EtCrypto? = null
-    private var reader: EtCrypto? = null
+    @Volatile private var socket: Socket? = null
+    @Volatile private var outputStream: OutputStream? = null
+    @Volatile private var readJob: Job? = null
+    @Volatile private var writer: EtCrypto? = null
+    @Volatile private var reader: EtCrypto? = null
     private val writeExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "et-writer").apply { isDaemon = true }
     }
@@ -66,20 +67,26 @@ class EtTransport(
      * Connects TCP, performs handshake, then enters read loop.
      */
     fun start(scope: CoroutineScope) {
-        if (closed) return
+        if (closed || !started.compareAndSet(false, true)) return
         logger.d(TAG, "Starting ET transport: $serverHost:$port")
 
         readJob = scope.launch(Dispatchers.IO) {
+            var sock: Socket? = null
             try {
-                val sock = Socket()
-                sock.connect(InetSocketAddress(serverHost, port), 10_000)
-                sock.tcpNoDelay = true
-                sock.soTimeout = 10_000  // Timeout for all handshake reads
-                socket = sock
-                outputStream = sock.getOutputStream()
+                val s = Socket()
+                sock = s
+                s.connect(InetSocketAddress(serverHost, port), 10_000)
+                s.tcpNoDelay = true
+                s.soTimeout = 10_000  // Timeout for all handshake reads
+                if (closed) {
+                    runCatching { s.close() }
+                    return@launch
+                }
+                socket = s
+                outputStream = s.getOutputStream()
 
-                val input = sock.getInputStream()
-                val output = sock.getOutputStream()
+                val input = s.getInputStream()
+                val output = s.getOutputStream()
 
                 // Phase 1: Unencrypted handshake
                 logger.d(TAG, "Sending ConnectRequest (clientId=${clientId.take(6)}...)")
@@ -102,33 +109,40 @@ class EtTransport(
 
                 // Phase 2: Set up encryption
                 val keyBytes = passkey.toByteArray(Charsets.US_ASCII)
-                writer = EtCrypto(keyBytes, EtCrypto.CLIENT_SERVER_NONCE_MSB)
-                reader = EtCrypto(keyBytes, EtCrypto.SERVER_CLIENT_NONCE_MSB)
+                val w = EtCrypto(keyBytes, EtCrypto.CLIENT_SERVER_NONCE_MSB)
+                val r = EtCrypto(keyBytes, EtCrypto.SERVER_CLIENT_NONCE_MSB)
+                writer = w
+                reader = r
 
                 // Phase 3: Send encrypted InitialPayload directly (already on IO thread, before read loop)
                 val initialPayload = EtProtocol.encodeInitialPayload(jumphost = false)
-                val encrypted = writer!!.encrypt(initialPayload)
+                val encrypted = w.encrypt(initialPayload)
                 EtProtocol.writeDataPacket(output, true, EtProtocol.HEADER_INITIAL_PAYLOAD, encrypted)
 
-                val (_, respHeader, respPayload) = EtProtocol.readDataPacket(input)
-                if (respHeader == EtProtocol.HEADER_INITIAL_RESPONSE) {
-                    val decrypted = reader!!.decrypt(respPayload)
-                    val respError = EtProtocol.decodeInitialResponse(decrypted)
-                    if (respError != null && respError.isNotEmpty()) {
-                        throw Exception("ET InitialResponse error: $respError")
-                    }
-                    logger.d(TAG, "Handshake complete")
-                } else {
-                    logger.d(TAG, "Unexpected header after InitialPayload: $respHeader")
+                val (respEncrypted, respHeader, respPayload) = EtProtocol.readDataPacket(input)
+                if (!respEncrypted) {
+                    throw Exception("ET server sent unencrypted InitialResponse")
                 }
+                if (respHeader != EtProtocol.HEADER_INITIAL_RESPONSE) {
+                    throw Exception("Unexpected ET header after InitialPayload: ${respHeader.toInt() and 0xFF}")
+                }
+                val decryptedResp = r.decrypt(respPayload)
+                val respError = EtProtocol.decodeInitialResponse(decryptedResp)
+                if (respError != null && respError.isNotEmpty()) {
+                    throw Exception("ET InitialResponse error: $respError")
+                }
+                logger.d(TAG, "Handshake complete")
 
                 // Clear handshake timeout for steady-state (keepalives handle liveness)
-                sock.soTimeout = 0
+                s.soTimeout = 0
 
                 // Phase 4: Steady-state read loop
                 while (!closed) {
-                    val (_, header, payload) = EtProtocol.readDataPacket(input)
-                    val decrypted = reader!!.decrypt(payload)
+                    val (pktEncrypted, header, payload) = EtProtocol.readDataPacket(input)
+                    if (!pktEncrypted) {
+                        throw Exception("ET server sent unencrypted data packet (header=${header.toInt() and 0xFF})")
+                    }
+                    val decrypted = r.decrypt(payload)
 
                     when (header) {
                         EtProtocol.HEADER_TERMINAL_BUFFER -> {
@@ -154,6 +168,9 @@ class EtTransport(
                     logger.e(TAG, "Transport error: ${e.message}", e)
                     onDisconnect?.invoke(false)
                 }
+            } finally {
+                runCatching { sock?.close() }
+                close()
             }
         }
     }
@@ -224,11 +241,12 @@ class EtTransport(
     override fun close() {
         if (closed) return
         closed = true
-        writeExecutor.shutdown()
-        try { writeExecutor.awaitTermination(1, TimeUnit.SECONDS) } catch (_: Exception) {}
-        readJob?.cancel()
-        try { socket?.close() } catch (_: Exception) {}
+        val sock = socket
         socket = null
         outputStream = null
+        try { sock?.close() } catch (_: Exception) {}
+        readJob?.cancel()
+        writeExecutor.shutdownNow()
+        try { writeExecutor.awaitTermination(500, TimeUnit.MILLISECONDS) } catch (_: Exception) {}
     }
 }

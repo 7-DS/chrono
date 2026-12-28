@@ -493,7 +493,8 @@ class ChronoSSHTerminalView(context: Context) : View(context) {
                     canvas.restoreToCount(checkpoint)
                 }
             }
-        }.onFailure {
+        }.onFailure { error ->
+            android.util.Log.w("ChronoSSHTerminalView", "Terminal render failed", error)
             if (terminalTypeface != Typeface.MONOSPACE) {
                 terminalTypeface = Typeface.MONOSPACE
                 renderer = terminalRendererOrFallback(rendererTextSizePx, terminalTypeface)

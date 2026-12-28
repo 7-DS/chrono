@@ -24,11 +24,14 @@ class UptimeScreenTest {
             snapshot(at = 90 * 60 * 1000L, status = ServerStatus.Unknown, uptime = "99 days")
         )
 
-        val buckets = uptimeBuckets(samples)
+        val buckets = uptimeBuckets(samples, nowEpochMillis = 90 * 60 * 1000L)
 
         assertEquals(UptimeBucketStatus.Up, buckets[45])
         assertEquals(UptimeBucketStatus.Down, buckets[46])
         assertEquals(UptimeBucketStatus.Unverified, buckets[47])
+
+        val staleBuckets = uptimeBuckets(samples, nowEpochMillis = 90 * 60 * 1000L + 48L * 60L * 60L * 1000L)
+        assertEquals(UptimeBucketStatus.NoData, staleBuckets[47])
     }
 
     @Test
@@ -39,8 +42,9 @@ class UptimeScreenTest {
             snapshot(at = 2, status = ServerStatus.Unknown)
         )
 
-        assertEquals(50.0, uptimePercent(samples, 24L * 60L * 60L * 1000L) ?: -1.0, 0.001)
-        assertNull(uptimePercent(listOf(snapshot(at = 0, status = ServerStatus.Unknown)), 24L * 60L * 60L * 1000L))
+        assertEquals(50.0, uptimePercent(samples, 24L * 60L * 60L * 1000L, nowEpochMillis = 2) ?: -1.0, 0.001)
+        assertNull(uptimePercent(listOf(snapshot(at = 0, status = ServerStatus.Unknown)), 24L * 60L * 60L * 1000L, nowEpochMillis = 2))
+        assertNull(uptimePercent(samples, 24L * 60L * 60L * 1000L, nowEpochMillis = 48L * 60L * 60L * 1000L))
     }
 
     private fun snapshot(at: Long, status: ServerStatus, uptime: String = "1 day"): MetricSnapshot {

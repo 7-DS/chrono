@@ -27,8 +27,10 @@ class SshMetricsCollector : MetricsCollector {
         const val HOST_TOOL_PATH = "PATH=\$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     }
 
+    @Volatile
     var lastVnStatDiagnostic: String = "vnStat: not collected"
         private set
+    @Volatile
     var lastCollectionDiagnostic: String = ""
         private set
 
@@ -380,14 +382,15 @@ class SshMetricsCollector : MetricsCollector {
         }.sortedBy { it.index }
     }
 
-    private fun parseAddresses(output: String): Map<String, String> {
+    internal fun parseAddresses(output: String): Map<String, String> {
         return output.lineSequence()
             .mapNotNull { line ->
                 val parts = line.trim().split(Regex("\\s+"))
                 val name = parts.getOrNull(1)
                     ?.normalizedInterfaceName()
                     ?: return@mapNotNull null
-                val address = parts.getOrNull(parts.indexOf("inet") + 1).orEmpty().ifBlank { "--" }
+                val inetIdx = parts.indexOf("inet")
+                val address = if (inetIdx >= 0) parts.getOrNull(inetIdx + 1).orEmpty().ifBlank { "--" } else "--"
                 name to address
             }
             .toMap()

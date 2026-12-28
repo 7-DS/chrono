@@ -28,6 +28,7 @@ class ChronoSSHTerminalEngine(
     private val applyProfileOnInit: Boolean = true
 ) : TerminalOutput(), TerminalSessionClient, TerminalEngine {
     private val terminalLock = Any()
+    private val oscLock = Any()
     private val transcript = StringBuilder()
     private val transcriptDecoder = TerminalTranscriptDecoder()
     private val transcriptSanitizer = TerminalTranscriptSanitizer()
@@ -36,13 +37,13 @@ class ChronoSSHTerminalEngine(
     @Volatile private var disposed = false
     private var terminalColumns = DEFAULT_COLUMNS
     private var terminalRows = DEFAULT_ROWS
-    private var copyToClipboard: (String) -> Unit = {}
-    private var clipboardTextProvider: () -> String? = { null }
+    @Volatile private var copyToClipboard: (String) -> Unit = {}
+    @Volatile private var clipboardTextProvider: () -> String? = { null }
     // Direct, non-Compose repaint poke. High-frequency PTY output drives this so the
     // View invalidates itself at display frame rate instead of recomposing the whole
     // Compose tree (and re-running the AndroidView update lambda) on every output chunk.
     @Volatile private var onRender: () -> Unit = {}
-    private var oscEventSink: (TerminalOscEvent) -> Unit = {}
+    @Volatile private var oscEventSink: (TerminalOscEvent) -> Unit = {}
     private val oscHandler = TerminalOscHandler(
         onClipboardSet = { text ->
             copyToClipboard(text)
@@ -108,7 +109,7 @@ class ChronoSSHTerminalEngine(
     override fun appendIncoming(bytes: ByteArray) {
         if (disposed) return
         if (bytes.isEmpty()) return
-        val filtered = oscHandler.process(bytes)
+        val filtered = synchronized(oscLock) { oscHandler.process(bytes) }
         if (filtered.isEmpty()) return
         synchronized(terminalLock) {
             transcript.append(transcriptSanitizer.sanitize(transcriptDecoder.decode(filtered)))
@@ -503,10 +504,10 @@ internal class TerminalTranscriptSanitizer {
     private var state = State.Normal
 
     fun sanitize(text: String): String {
-    val cleaned = StringBuilder(text.length)
-    var index = 0
-    while (index < text.length) {
-        val char = text[index]
+        val cleaned = StringBuilder(text.length)
+        var index = 0
+        while (index < text.length) {
+            val char = text[index]
             when (state) {
                 State.Normal -> {
                     if (char == '\u001B') {

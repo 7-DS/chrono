@@ -3,6 +3,8 @@ package com.chrono.ssh.ui.screens
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
@@ -149,6 +151,9 @@ import com.chrono.ssh.ui.terminal.terminalSearchNavigate
 import java.util.Locale
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -180,10 +185,18 @@ class TerminalWorkspaceState(
     var tmuxRestorableSessionName by mutableStateOf<String?>(null)
     var tmuxRestorableWindowIndex by mutableStateOf<Int?>(null)
     var reconnectRequestSerial by mutableIntStateOf(0)
+    private var lastAutoConnectRequestKey: String? = null
     private var connectGeneration = 0
 
     val connected: Boolean
         get() = session != null
+
+    fun consumeAutoConnectRequest(requestId: String?): Boolean {
+        val key = requestId ?: "__initial__"
+        if (lastAutoConnectRequestKey == key) return false
+        lastAutoConnectRequestKey = key
+        return true
+    }
 
     fun detachEngineIfInitialized() {
         if (engineDelegate.isInitialized()) engine.detach()
@@ -563,17 +576,22 @@ fun TerminalScreen(
     }
 
     fun configureEngineClipboard() {
+        val mainHandler = Handler(Looper.getMainLooper())
+        fun runOnMain(block: () -> Unit) {
+            if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
+        }
         workspace.engine.setClipboardHandlers(
-            copyText = { text -> clipboard.setText(AnnotatedString(text)) },
+            copyText = { text -> runOnMain { clipboard.setText(AnnotatedString(text)) } },
             pasteText = { clipboard.getText()?.text }
         )
         workspace.engine.setOscEventSink { event ->
-            workspace.lastAction = when (event) {
+            val action = when (event) {
                 is TerminalOscEvent.ClipboardSet -> "Remote copied ${event.text.length} chars"
                 is TerminalOscEvent.Hyperlink -> event.uri?.let { "Remote link: $it" } ?: "Remote link closed"
                 is TerminalOscEvent.Notification -> listOf(event.title, event.body).filter { it.isNotBlank() }.joinToString(": ").ifBlank { "Remote notification" }
                 is TerminalOscEvent.WorkingDirectory -> "Remote cwd: ${event.cwd}"
             }
+            runOnMain { workspace.lastAction = action }
         }
     }
 
@@ -786,7 +804,9 @@ fun TerminalScreen(
         scope.launch {
             try {
                 val nextSession = if (localShell) {
-                    LocalShellSession(selectedServer.id, context.applicationContext, selectedServer.name, selectedServer.prootConfig)
+                    withContext(Dispatchers.IO) {
+                        LocalShellSession(selectedServer.id, context.applicationContext, selectedServer.name, selectedServer.prootConfig)
+                    }
                 } else if (moshShell) {
                     (transport as? MoshCapableTransport)?.connectMosh(
                         profile = selectedServer.copy(
@@ -851,7 +871,9 @@ fun TerminalScreen(
                                 workspace.lastAction = "Reconnecting 1/$maxReconnects"
                                 onConnectionEvent(selectedServer, ConnectionEventLevel.Info, "Terminal auto-reconnect 1/$maxReconnects.")
                                 delay(terminalReconnectDelayMillis(1))
-                                connectShell(HostKeyDecision.TrustAndRemember, reconnectAttempt = 1)
+                                if (workspace.isCurrentConnectGeneration(connectGeneration) && workspace.session == null) {
+                                    connectShell(HostKeyDecision.TrustAndRemember, reconnectAttempt = 1)
+                                }
                             }
                         }
                     }
@@ -890,6 +912,7 @@ fun TerminalScreen(
                 )
                 if (!localShell && !moshShell) scanTmuxSessionsAfterConnect(nextSession)
             } catch (error: Exception) {
+                if (error is CancellationException) throw error
                 if (!workspace.isCurrentConnectGeneration(connectGeneration)) return@launch
                 if (error.requiresPrivateKeyPassphrase()) {
                     workspace.status = "Passphrase required"
@@ -904,7 +927,9 @@ fun TerminalScreen(
                     workspace.lastAction = "Reconnecting $nextAttempt/$maxReconnects"
                     onConnectionEvent(selectedServer, ConnectionEventLevel.Warning, "Terminal auto-reconnect retry $nextAttempt/$maxReconnects after connection interruption.")
                     delay(terminalReconnectDelayMillis(nextAttempt))
-                    connectShell(decision, privateKeyPassphrase, reconnectAttempt = nextAttempt)
+                    if (workspace.isCurrentConnectGeneration(connectGeneration) && workspace.session == null) {
+                        connectShell(decision, privateKeyPassphrase, reconnectAttempt = nextAttempt)
+                    }
                     return@launch
                 }
                 workspace.status = "Failed"
@@ -957,6 +982,7 @@ fun TerminalScreen(
                     "Host-key review result: ${workspace.pendingHostKey?.algorithm ?: "unknown"} ${workspace.pendingHostKey?.fingerprint ?: "unavailable"} [${workspace.pendingHostKey?.state ?: "Unknown"}]."
                 )
             } catch (error: Exception) {
+                if (error is CancellationException) throw error
                 workspace.status = "Failed"
                 workspace.lastAction = terminalUserFacingError(error)
                 onConnectionEvent(
@@ -1027,7 +1053,8 @@ fun TerminalScreen(
         }
     }
 
-    LaunchedEffect(autoConnectRequestId, workspaceKey, workspace.session, workspace.status, workspace.pendingHostKey, workspace.pendingPassphraseDecision) {
+    LaunchedEffect(autoConnectRequestId, workspaceKey) {
+        if (!workspace.consumeAutoConnectRequest(autoConnectRequestId)) return@LaunchedEffect
         val ready = workspace.session == null &&
             workspace.status !in setOf("Connecting", "Review host key", "Passphrase required") &&
             workspace.pendingHostKey == null &&
@@ -1775,6 +1802,7 @@ private fun TerminalSessionLogo(server: ServerProfile, modifier: Modifier = Modi
                 context.contentResolver.openInputStream(uri)?.use { stream ->
                     BitmapFactory.decodeStream(stream, null, bounds)
                 }
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@let null
                 var sampleSize = 1
                 val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
                 while (maxDim / sampleSize > 192) {

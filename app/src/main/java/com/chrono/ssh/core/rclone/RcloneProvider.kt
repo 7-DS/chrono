@@ -100,7 +100,7 @@ data class ConfigState(
     val authUrl: String?
         get() = option?.help?.let { help ->
             val urlRegex = Regex("""https?://\S+""")
-            urlRegex.find(help)?.value
+            urlRegex.find(help)?.value?.trimEnd('.', ',', ';', ':', ')', ']', '>', '"', '\'')
         }
 }
 

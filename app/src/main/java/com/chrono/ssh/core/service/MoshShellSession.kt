@@ -27,7 +27,7 @@ class MoshShellSession(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val closed = AtomicBoolean(false)
     private val transcript = StringBuilder()
-    private var outputSink: (ByteArray) -> Unit = {}
+    @Volatile private var outputSink: (ByteArray) -> Unit = {}
     @Volatile private var closeHandler: () -> Unit = {}
     private val transport = MoshTransport(
         serverIp = bootstrap.serverIp,
@@ -36,7 +36,9 @@ class MoshShellSession(
         onOutput = { bytes, offset, length ->
             if (!closed.get()) {
                 val chunk = bytes.copyOfRange(offset, offset + length)
-                transcript.append(chunk.toString(StandardCharsets.UTF_8))
+                synchronized(transcript) {
+                    appendBoundedTranscript(transcript, chunk.toString(StandardCharsets.UTF_8))
+                }
                 outputSink(chunk)
             }
         },
@@ -68,7 +70,7 @@ class MoshShellSession(
     }
 
     override val transcriptPreview: String
-        get() = transcript.toString().takeLast(1200)
+        get() = synchronized(transcript) { transcript.toString().takeLast(1200) }
     override val isConnected: Boolean get() = !closed.get()
 
     override suspend fun execute(command: String, timeoutSeconds: Long): CommandResult {

@@ -65,23 +65,55 @@ internal fun sshjShellCanUseTerminal(clientConnected: Boolean, shellOpen: Boolea
 }
 
 private fun readSshjCommandResult(command: String, cmd: Session.Command, timeoutSeconds: Long = 12L): CommandResult {
-    val executor = Executors.newSingleThreadExecutor()
+    val maxBytes = 2 * 1024 * 1024
+    fun drainBounded(input: java.io.InputStream, output: java.io.ByteArrayOutputStream) {
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            val allowed = (maxBytes - total).coerceAtLeast(0)
+            if (allowed > 0) {
+                val writeLen = minOf(read, allowed)
+                output.write(buffer, 0, writeLen)
+                total += writeLen
+            }
+        }
+    }
+    val stdoutOut = java.io.ByteArrayOutputStream()
+    val stderrOut = java.io.ByteArrayOutputStream()
+    val stdoutThread = Thread({ runCatching { cmd.inputStream.use { drainBounded(it, stdoutOut) } } }, "chrono-ssh-stdout").apply {
+        isDaemon = true
+        start()
+    }
+    val stderrThread = Thread({ runCatching { cmd.errorStream.use { drainBounded(it, stderrOut) } } }, "chrono-ssh-stderr").apply {
+        isDaemon = true
+        start()
+    }
     return try {
-        val future = executor.submit<CommandResult> {
-            val stdout = cmd.inputStream.readBytes().toString(Charsets.UTF_8)
-            val stderr = cmd.errorStream.readBytes().toString(Charsets.UTF_8)
-            cmd.join(timeoutSeconds, TimeUnit.SECONDS)
-            CommandResult(command, cmd.exitStatus ?: -1, stdout, stderr)
-        }
-        try {
-            future.get(timeoutSeconds, TimeUnit.SECONDS)
-        } catch (_: Exception) {
+        cmd.join(timeoutSeconds, TimeUnit.SECONDS)
+        val joined = runCatching {
+            stdoutThread.join(timeoutSeconds.coerceAtLeast(1L) * 1_000L)
+            stderrThread.join(timeoutSeconds.coerceAtLeast(1L) * 1_000L)
+        }.isSuccess
+        if (!joined || stdoutThread.isAlive || stderrThread.isAlive) {
             runCatching { cmd.close() }
-            future.cancel(true)
-            CommandResult(command, -1, "", "Command timed out.")
+            runCatching { stdoutThread.join(300) }
+            runCatching { stderrThread.join(300) }
+            return CommandResult(command, -1, stdoutOut.toString(Charsets.UTF_8.name()), "Command timed out.")
         }
+        CommandResult(
+            command,
+            cmd.exitStatus ?: -1,
+            stdoutOut.toString(Charsets.UTF_8.name()),
+            stderrOut.toString(Charsets.UTF_8.name())
+        )
+    } catch (_: Exception) {
+        runCatching { cmd.close() }
+        CommandResult(command, -1, stdoutOut.toString(Charsets.UTF_8.name()), "Command timed out.")
     } finally {
-        executor.shutdownNow()
+        runCatching { cmd.inputStream.close() }
+        runCatching { cmd.errorStream.close() }
     }
 }
 
@@ -337,7 +369,6 @@ class SshjTransport(
                 }
             }, "chrono-forward-${rule.id}").apply {
                 isDaemon = true
-                start()
             }
             forwards[rule.id] = RunningForward(
                 connection = active,
@@ -347,12 +378,14 @@ class SshjTransport(
                 remoteForward = null,
                 worker = worker
             )
+            worker.start()
             ForwardRuntimePolicy.running(
                 rule,
                 boundAddress = "${rule.localHost}:$boundPort",
                 lastMessage = "Forwarding ${rule.localHost}:$boundPort to ${rule.remoteHost}:${rule.remotePort}"
             )
         } catch (error: Exception) {
+            forwards.remove(rule.id)
             connection?.close()
             throw mapSshError("Forward start failed for ${rule.localHost}:${rule.localPort}", error)
         }
@@ -396,7 +429,6 @@ class SshjTransport(
                 }
             }, "chrono-remote-forward-${rule.id}").apply {
                 isDaemon = true
-                start()
             }
             forwards[rule.id] = RunningForward(
                 connection = active,
@@ -406,12 +438,14 @@ class SshjTransport(
                 remoteForward = bound,
                 worker = worker
             )
+            worker.start()
             ForwardRuntimePolicy.running(
                 rule,
                 boundAddress = "${bound.address}:${bound.port}",
                 lastMessage = "Forwarding ${bound.address}:${bound.port} to ${rule.localHost}:${rule.localPort}"
             )
         } catch (error: Exception) {
+            forwards.remove(rule.id)
             connection?.close()
             throw mapSshError("Remote forward start failed for ${rule.remoteHost}:${rule.remotePort}", error)
         }
@@ -439,18 +473,21 @@ class SshjTransport(
             }
             val boundPort = socket.localPort
             val activeConnection = active
+            val socksExecutor = Executors.newFixedThreadPool(16) { runnable ->
+                Thread(runnable, "chrono-socks-${rule.id}").apply { isDaemon = true }
+            }
             val worker = Thread({
                 val listenError = runCatching {
                     while (!socket.isClosed) {
                         val clientSocket = socket.accept()
-                        Thread({
-                            handleSocksClient(activeConnection, clientSocket)
-                        }, "chrono-socks-${rule.id}").apply {
-                            isDaemon = true
-                            start()
+                        runCatching {
+                            socksExecutor.execute { handleSocksClient(activeConnection, clientSocket) }
+                        }.onFailure {
+                            runCatching { clientSocket.close() }
                         }
                     }
                 }.exceptionOrNull()?.takeUnless { socket.isClosed }
+                socksExecutor.shutdownNow()
                 runCatching { socket.close() }
                 activeConnection.close()
                 val removed = forwards.remove(rule.id)
@@ -464,7 +501,6 @@ class SshjTransport(
                 }
             }, "chrono-socks-listener-${rule.id}").apply {
                 isDaemon = true
-                start()
             }
             forwards[rule.id] = RunningForward(
                 connection = active,
@@ -474,12 +510,14 @@ class SshjTransport(
                 remoteForward = null,
                 worker = worker
             )
+            worker.start()
             ForwardRuntimePolicy.running(
                 rule,
                 boundAddress = "${rule.localHost}:$boundPort",
                 lastMessage = "SOCKS5 proxy listening on ${rule.localHost}:$boundPort"
             )
         } catch (error: Exception) {
+            forwards.remove(rule.id)
             connection?.close()
             throw mapSshError("Dynamic SOCKS start failed for ${rule.localHost}:${rule.localPort}", error)
         }
@@ -499,7 +537,14 @@ class SshjTransport(
                 .onFailure { runCatching { Socks5Protocol.writeFailure(output) } }
                 .getOrNull() ?: return
             val direct = runCatching {
-                active.client.newDirectConnection(request.host, request.port).also { it.open() }
+                val channel = active.client.newDirectConnection(request.host, request.port)
+                try {
+                    channel.open()
+                    channel
+                } catch (error: Exception) {
+                    runCatching { channel.close() }
+                    throw error
+                }
             }.onFailure {
                 runCatching { Socks5Protocol.writeFailure(output) }
             }.getOrNull() ?: return
@@ -512,8 +557,11 @@ class SshjTransport(
                     isDaemon = true
                     start()
                 }
-                runCatching { channel.inputStream.copyTo(output) }
-                runCatching { upstream.interrupt() }
+                try {
+                    runCatching { channel.inputStream.copyTo(output) }
+                } finally {
+                    runCatching { upstream.interrupt() }
+                }
             }
         }
     }
@@ -609,7 +657,7 @@ class SshjTransport(
         if (knownHostLookup(jump.profile)?.trusted != true) {
             throw SshFailure.HostKeyRejected("Approve the jump host key for ${jump.profile.name} before using it.")
         }
-        val jumpConnection = connectClient(jump.profile, { HostKeyDecision.TrustAndRemember }, nextVisited)
+        val jumpConnection = connectClient(jump.profile, { HostKeyDecision.Reject }, nextVisited)
         return try {
             authenticate(jumpConnection.client, jump.profile, jump.credential, privateKeyPassphrase = savedForwardPassphrase(jump.credential))
             val targetClient = newClient(profile, hostKeyDecision)
@@ -843,7 +891,7 @@ class SshjTransport(
     ) : SshSession {
         override val id: String = "sshj-$serverId-${UUID.randomUUID()}"
         private val transcript = StringBuilder()
-        private var outputSink: (ByteArray) -> Unit = {}
+        @Volatile private var outputSink: (ByteArray) -> Unit = {}
         @Volatile private var closeHandler: () -> Unit = {}
         private val closed = AtomicBoolean(false)
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -856,7 +904,9 @@ class SshjTransport(
                         val read = runCatching { shell.inputStream.read(buffer) }.getOrElse { -1 }
                         if (read <= 0) break
                         val bytes = buffer.copyOf(read)
-                        appendBoundedTranscript(transcript, bytes.toString(Charsets.UTF_8))
+                        synchronized(transcript) {
+                            appendBoundedTranscript(transcript, bytes.toString(Charsets.UTF_8))
+                        }
                         outputSink(bytes)
                     }
                 } finally {
@@ -867,7 +917,7 @@ class SshjTransport(
         }
 
         override val transcriptPreview: String
-            get() = transcript.takeLast(1200).toString()
+            get() = synchronized(transcript) { transcript.takeLast(1200).toString() }
         override val isConnected: Boolean get() = canUseTerminal()
 
         override suspend fun execute(command: String, timeoutSeconds: Long): CommandResult = withContext(Dispatchers.IO) {
@@ -1231,8 +1281,17 @@ class SshjTransport(
                     }
                 }
                 runCatching { sftp.rename(tempPath, destination) }.getOrElse { renameError ->
-                    runCatching { sftp.rm(destination) }.getOrNull()
-                    runCatching { sftp.rename(tempPath, destination) }.getOrElse { throw renameError }
+                    val backupPath = normalizeRemotePath(
+                        SftpAtomicUploadPolicy.tempPathFor(destination, "bak-${UUID.randomUUID()}")
+                    )
+                    val backedUp = runCatching { sftp.rename(destination, backupPath) }.isSuccess
+                    if (!backedUp) throw renameError
+                    val retry = runCatching { sftp.rename(tempPath, destination) }
+                    if (retry.isFailure) {
+                        runCatching { sftp.rename(backupPath, destination) }
+                        throw retry.exceptionOrNull() ?: renameError
+                    }
+                    runCatching { sftp.rm(backupPath) }
                 }
             } catch (error: Throwable) {
                 runCatching { sftp.rm(tempPath) }
@@ -1384,7 +1443,10 @@ class SshjTransport(
     }
 
     private fun sha256Fingerprint(key: PublicKey): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(key.encoded)
+        val wireBytes = runCatching {
+            net.schmizz.sshj.common.Buffer.PlainBuffer().putPublicKey(key).compactData
+        }.getOrElse { key.encoded }
+        val digest = MessageDigest.getInstance("SHA-256").digest(wireBytes)
         return "SHA256:${Base64.getEncoder().withoutPadding().encodeToString(digest)}"
     }
 
@@ -1417,7 +1479,21 @@ class SshjTransport(
 
     private fun wipeAndDelete(file: File) {
         runCatching {
-            if (file.exists()) file.writeText("", Charsets.UTF_8)
+            if (file.exists()) {
+                val len = file.length()
+                if (len > 0L) {
+                    java.io.RandomAccessFile(file, "rw").use { raf ->
+                        val zeros = ByteArray(4096)
+                        var remaining = len
+                        while (remaining > 0L) {
+                            val chunk = minOf(zeros.size.toLong(), remaining).toInt()
+                            raf.write(zeros, 0, chunk)
+                            remaining -= chunk
+                        }
+                        raf.fd.sync()
+                    }
+                }
+            }
         }
         runCatching { file.delete() }
     }
@@ -1498,7 +1574,7 @@ internal fun credentialNotReadyMessage(profile: ServerProfile, credential: Crede
 
 internal fun sanitizeKeyLoaderError(raw: String): String {
     return raw
-        .replace(Regex("/data/user/0/[^\\s:]+/cache/ssh-keys/[^\\s:]+"), "<temporary-key-file>")
+        .replace(Regex("/data/(?:user/\\d+|data)/[^\\s:]+/cache/ssh-keys/[^\\s:]+"), "<temporary-key-file>")
         .replace(Regex("\\\\cache\\\\ssh-keys\\\\[^\\s:]+"), "\\cache\\ssh-keys\\<temporary-key-file>")
         .ifBlank { "unknown key-loader error" }
 }

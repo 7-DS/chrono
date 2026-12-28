@@ -38,6 +38,33 @@ fun typeRdpChar(
 }
 
 /**
+ * Type an arbitrary string over RDP, iterating full Unicode code points (so
+ * surrogate pairs such as emoji send a single code point rather than two broken
+ * UTF-16 halves) and collapsing CRLF sequences into a single Enter keystroke.
+ */
+fun typeRdpText(
+    text: String,
+    sendKey: (Int, Boolean) -> Unit,
+    sendUnicode: (Int) -> Unit,
+) {
+    var i = 0
+    while (i < text.length) {
+        val cp = text.codePointAt(i)
+        if (cp == '\r'.code && i + 1 < text.length && text[i + 1] == '\n') {
+            typeRdpChar('\n', sendKey, sendUnicode)
+            i += 2
+            continue
+        }
+        if (cp <= 0xFFFF) {
+            typeRdpChar(cp.toChar(), sendKey, sendUnicode)
+        } else {
+            sendUnicode(cp)
+        }
+        i += Character.charCount(cp)
+    }
+}
+
+/**
  * Convert an ASCII character to a Windows AT-keyboard Set 1 scancode
  * plus a shift indicator (true = needs left-shift held). Returns null
  * for chars that have no scancode on a US keyboard (use the Unicode

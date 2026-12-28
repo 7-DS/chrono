@@ -28,14 +28,27 @@ class AndroidSecretStore(context: Context) : SecretStore {
             .joinToString("")
             .replace(Regex("-+"), "-")
             .trim('-')
+            .take(64)
+            .trim('-')
             .ifBlank { "secret" }
         val ref = "secret-$safeLabel-${UUID.randomUUID()}.v1"
-        File(secretsDir, ref).writeText(
-            listOf(
-                Base64.encodeToString(cipher.iv, Base64.NO_WRAP),
-                Base64.encodeToString(encrypted, Base64.NO_WRAP)
-            ).joinToString("\n")
-        )
+        val target = File(secretsDir, ref)
+        val tmp = File(secretsDir, "$ref.tmp")
+        try {
+            tmp.writeText(
+                listOf(
+                    Base64.encodeToString(cipher.iv, Base64.NO_WRAP),
+                    Base64.encodeToString(encrypted, Base64.NO_WRAP)
+                ).joinToString("\n")
+            )
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+        } catch (error: Exception) {
+            tmp.delete()
+            throw error
+        }
         ref
     }
 
@@ -55,9 +68,9 @@ class AndroidSecretStore(context: Context) : SecretStore {
         Unit
     }
 
-    private fun secretKey(): SecretKey {
+    private fun secretKey(): SecretKey = synchronized(keyLock) {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return@synchronized it.secretKey }
 
         val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         keyGenerator.init(
@@ -70,10 +83,11 @@ class AndroidSecretStore(context: Context) : SecretStore {
                 .setRandomizedEncryptionRequired(true)
                 .build()
         )
-        return keyGenerator.generateKey()
+        keyGenerator.generateKey()
     }
 
     private companion object {
+        val keyLock = Any()
         const val ANDROID_KEYSTORE = "AndroidKeyStore"
         const val KEY_ALIAS = "ChronoSSH.local.secrets.v1"
         const val TRANSFORMATION = "AES/GCM/NoPadding"

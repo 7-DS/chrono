@@ -21,10 +21,17 @@ class TcpReachabilityProbe(
         var errorMessage: String? = null
         val elapsed = measureTimeMillis {
             try {
-                Socket().use { socket ->
-                    socket.connect(InetSocketAddress(profile.host, profile.port), timeoutMs)
-                    connected = true
+                kotlinx.coroutines.withTimeout(timeoutMs.toLong().coerceAtLeast(100L) + 250L) {
+                    val address = java.net.InetAddress.getByName(profile.host)
+                    Socket().use { socket ->
+                        socket.connect(InetSocketAddress(address, profile.port), timeoutMs)
+                        connected = true
+                    }
                 }
+            } catch (error: kotlinx.coroutines.TimeoutCancellationException) {
+                errorMessage = "Timed out after ${timeoutMs} ms"
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
             } catch (error: Exception) {
                 errorMessage = error.message ?: error::class.java.simpleName
             }

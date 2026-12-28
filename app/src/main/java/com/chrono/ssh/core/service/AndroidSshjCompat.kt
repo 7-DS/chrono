@@ -402,8 +402,14 @@ internal object AndroidSshjCompat {
         if (passphrase.isNullOrBlank()) return null
         return runCatching {
             val encryptedInfo = EncryptedPrivateKeyInfo(body)
-            val secretKey = SecretKeyFactory.getInstance(encryptedInfo.algName)
-                .generateSecret(PBEKeySpec(passphrase.toCharArray()))
+            val chars = passphrase.toCharArray()
+            val spec = PBEKeySpec(chars)
+            val secretKey = try {
+                SecretKeyFactory.getInstance(encryptedInfo.algName).generateSecret(spec)
+            } finally {
+                spec.clearPassword()
+                chars.fill('\u0000')
+            }
             val cipher = Cipher.getInstance(encryptedInfo.algName)
             cipher.init(Cipher.DECRYPT_MODE, secretKey, encryptedInfo.algParameters)
             encryptedInfo.getKeySpec(cipher)
@@ -605,14 +611,14 @@ internal object AndroidSshjCompat {
             check(byteCount in 1..4) { "Unsupported DER length." }
             var length = 0
             repeat(byteCount) { length = (length shl 8) or readByte() }
-            check(length >= 0 && position + length <= data.size) { "Invalid DER length." }
+            check(length >= 0 && length <= data.size - position) { "Invalid DER length." }
             return length
         }
 
         fun readInteger(): BigInteger {
             expect(0x02)
             val length = readLength()
-            check(length > 0 && position + length <= data.size) { "Invalid DER integer length." }
+            check(length > 0 && length <= data.size - position) { "Invalid DER integer length." }
             val bytes = data.copyOfRange(position, position + length)
             position += length
             return BigInteger(bytes)
@@ -630,7 +636,7 @@ internal object AndroidSshjCompat {
             private set
 
         fun expectBytes(expected: ByteArray) {
-            check(position + expected.size <= data.size) { "Unexpected end of OpenSSH key." }
+            check(expected.size <= data.size - position) { "Unexpected end of OpenSSH key." }
             expected.forEachIndexed { offset, byte ->
                 check(data[position + offset] == byte) { "OpenSSH key magic mismatch." }
             }
@@ -638,7 +644,7 @@ internal object AndroidSshjCompat {
         }
 
         fun readUInt32(): Int {
-            check(position + 4 <= data.size) { "Unexpected end of OpenSSH key." }
+            check(4 <= data.size - position) { "Unexpected end of OpenSSH key." }
             val value = ((data[position].toInt() and 0xFF) shl 24) or
                 ((data[position + 1].toInt() and 0xFF) shl 16) or
                 ((data[position + 2].toInt() and 0xFF) shl 8) or
@@ -653,7 +659,7 @@ internal object AndroidSshjCompat {
 
         fun readStringBytes(): ByteArray {
             val length = readUInt32()
-            check(length >= 0 && position + length <= data.size) { "Invalid OpenSSH key string length." }
+            check(length >= 0 && length <= data.size - position) { "Invalid OpenSSH key string length." }
             return data.copyOfRange(position, position + length).also { position += length }
         }
 

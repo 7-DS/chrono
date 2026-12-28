@@ -566,6 +566,7 @@ private fun ServerCardGlyph(server: ServerProfile) {
                 context.contentResolver.openInputStream(uri)?.use { stream ->
                     BitmapFactory.decodeStream(stream, null, bounds)
                 }
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@let null
                 var sampleSize = 1
                 val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
                 while (maxDim / sampleSize > 192) {

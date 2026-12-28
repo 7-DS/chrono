@@ -722,8 +722,19 @@ object LinuxMetricParsers {
         val blocks = mutableListOf<String>()
         var depth = 0
         var start = -1
+        var inString = false
+        var escaped = false
         output.forEachIndexed { index, char ->
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    char == '\\' -> escaped = true
+                    char == '"' -> inString = false
+                }
+                return@forEachIndexed
+            }
             when (char) {
+                '"' -> inString = true
                 '{' -> {
                     if (depth == 0) start = index
                     depth++

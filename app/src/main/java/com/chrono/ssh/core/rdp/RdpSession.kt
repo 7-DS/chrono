@@ -58,6 +58,7 @@ class RdpSession(
 
     @Volatile
     private var closed = false
+    @Volatile
     private var client: RdpClient? = null
     private var currentBitmap: Bitmap? = null
     private val startTime = System.currentTimeMillis()
@@ -84,6 +85,7 @@ class RdpSession(
     var onCursorPosition: ((Int, Int) -> Unit)? = null
 
     /** Last non-null cursor shape, re-emitted on PointerDefault. */
+    @Volatile
     private var lastCursor: Triple<Bitmap, Int, Int>? = null
 
     /** Called when an error occurs. */
@@ -109,10 +111,10 @@ class RdpSession(
      */
     fun start() {
         if (closed) return
-        RdpRuntimeConfigPolicy.validate(width, height, colorDepth, port)
         log("D", "Starting RDP session $sessionId: $host:$port user=$username")
 
         try {
+            RdpRuntimeConfigPolicy.validate(width, height, colorDepth, port)
             val config = RdpConfig(
                 username = username,
                 password = password,
@@ -146,7 +148,6 @@ class RdpSession(
                     log("D", "Desktop resized: ${width}x${height}")
                     try {
                         synchronized(this@RdpSession) {
-                            currentBitmap?.recycle()
                             currentBitmap = null
                         }
                         refreshBitmap()
@@ -188,7 +189,8 @@ class RdpSession(
                     if (closed) return
                     val w = width.toInt()
                     val h = height.toInt()
-                    if (w <= 0 || h <= 0 || rgba.size < w * h * 4) {
+                    val requiredBytes = w.toLong() * h.toLong() * 4L
+                    if (w <= 0 || h <= 0 || requiredBytes > rgba.size.toLong()) {
                         log("E", "Bad pointer bitmap ${w}x$h, ${rgba.size} bytes")
                         return
                     }
@@ -252,10 +254,12 @@ class RdpSession(
             onError?.invoke(e)
             return
         }
-        synchronized(this) {
+        val emit = synchronized(this) {
+            if (closed) return@synchronized false
             currentBitmap = bitmap
+            true
         }
-        onFrameUpdate?.invoke(bitmap)
+        if (emit) onFrameUpdate?.invoke(bitmap)
     }
 
     /**
@@ -264,8 +268,11 @@ class RdpSession(
     private fun frameToBitmap(frame: FrameData): Bitmap {
         val w = frame.width.toInt()
         val h = frame.height.toInt()
+        require(w in 1..8192 && h in 1..8192) { "Invalid RDP frame dimensions: ${w}x$h" }
+        val requiredBytes = w.toLong() * h.toLong() * 4L
+        require(frame.pixels.size.toLong() >= requiredBytes) { "RDP frame buffer too small: ${frame.pixels.size} < $requiredBytes" }
         val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(frame.pixels))
+        bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(frame.pixels, 0, requiredBytes.toInt()))
         return bitmap
     }
 
@@ -348,14 +355,15 @@ class RdpSession(
         if (closed) return
         closed = true
         log("D", "Closing RDP session $sessionId")
+        val c = client
+        client = null
         try {
-            client?.disconnect()
+            c?.disconnect()
         } catch (e: Exception) {
             log("E", "Error disconnecting RDP: ${e.message}")
         }
-        client = null
+        lastCursor = null
         synchronized(this) {
-            currentBitmap?.recycle()
             currentBitmap = null
         }
     }

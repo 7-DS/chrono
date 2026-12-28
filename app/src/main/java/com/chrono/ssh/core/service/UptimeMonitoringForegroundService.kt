@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -32,7 +33,18 @@ class UptimeMonitoringForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureChannel()
-        startForeground(NotificationId, notification())
+        val started = runCatching {
+            val notif = notification()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NotificationId, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NotificationId, notif)
+            }
+        }.isSuccess
+        if (!started) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         val enabled = intent?.getBooleanExtra(ExtraEnabled, true) ?: true
         if (!enabled) {
             stopSelf(startId)
@@ -45,8 +57,13 @@ class UptimeMonitoringForegroundService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        if (!ChronoSSHRepository(applicationContext).loadSettings().uptimeBackgroundMonitoringEnabled) {
-            stopSelf()
+        scope.launch {
+            val keepRunning = runCatching {
+                ChronoSSHRepository.isUptimeBackgroundMonitoringEnabled(applicationContext)
+            }.getOrDefault(false)
+            if (!keepRunning) {
+                stopSelf()
+            }
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -66,7 +83,7 @@ class UptimeMonitoringForegroundService : Service() {
                 stopSelf()
                 break
             }
-            val servers = repository.servers.filter { it.monitoringConfig.enabled }
+            val servers = repository.loadEnabledMonitoringServersSnapshot()
             servers.forEach { server ->
                 val result = runCatching { probe.probe(server) }.getOrElse { error ->
                     ReachabilityResult(

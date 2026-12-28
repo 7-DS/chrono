@@ -241,7 +241,7 @@ object KeyMaterialInspector {
 
         fun readString(): ByteArray {
             val length = readUInt32()
-            check(length >= 0 && position + length <= data.size)
+            check(length >= 0 && length <= data.size - position)
             return data.copyOfRange(position, position + length).also { position += length }
         }
     }

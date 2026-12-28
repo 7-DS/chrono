@@ -42,7 +42,10 @@ class MoshConnection(
     private var sendNonceSeq = 0L
     private var fragmentIdCounter = 0
 
-    // Reuse zlib instances — send is single-threaded, receive is single-threaded
+    private val deflateLock = Any()
+    private val inflateLock = Any()
+    @Volatile private var closed = false
+    // Reuse zlib instances — send is single-threaded, receive is single-threaded, locked against close()
     private val deflater = Deflater()
     private val inflater = Inflater()
     // Reuse buffers for zlib work
@@ -56,8 +59,8 @@ class MoshConnection(
     @Volatile var lastReceivedTimestamp: Int = 0
         private set
 
-    // Fragment reassembly buffer
-    private val fragmentBuffer = mutableMapOf<Long, FragmentAssembly>()
+    // Fragment reassembly buffer (insertion-ordered for oldest eviction)
+    private val fragmentBuffer = LinkedHashMap<Long, FragmentAssembly>()
 
     private class FragmentAssembly {
         var totalExpected: Int = -1
@@ -68,6 +71,7 @@ class MoshConnection(
      * Send a TransportInstruction, compressing and fragmenting as needed.
      */
     fun sendInstruction(instruction: TransportInstruction) {
+        if (closed) return
         val serialized = instruction.toByteArray()
         val payload = zlibCompress(serialized)
         val fragId = (fragmentIdCounter++).toLong() and 0xFFFFL
@@ -108,10 +112,9 @@ class MoshConnection(
         // Encrypt with client→server direction
         val nonceVal = DIRECTION_TO_SERVER or sendNonceSeq++
         val packet = crypto.encrypt(nonceVal, plaintext)
-        // Serialize with rebindSocket so we never send through a socket the
-        // rebind path has just closed. The lock is uncontended under normal
-        // operation (sends run back to back on one thread; rebinds are rare).
+        // Serialize with rebindSocket/close so we never send through a closed socket.
         synchronized(socketLock) {
+            if (closed) return
             socket.send(packet, serverHost, serverPort)
         }
     }
@@ -121,8 +124,12 @@ class MoshConnection(
      * @return the instruction, or null on timeout
      */
     fun receiveInstruction(timeoutMs: Int): TransportInstruction? {
-        while (true) {
-            val received = socket.receive(recvBuf, timeoutMs) ?: return null
+        while (!closed) {
+            val activeSocket = synchronized(socketLock) {
+                if (closed) return null
+                socket
+            }
+            val received = activeSocket.receive(recvBuf, timeoutMs) ?: return null
 
             val packet = recvBuf.copyOf(received.length)
 
@@ -164,8 +171,14 @@ class MoshConnection(
                 }
             }
 
-            // Multi-fragment reassembly
-            val assembly = fragmentBuffer.getOrPut(fragmentId) { FragmentAssembly() }
+            // Multi-fragment reassembly (evict oldest incomplete assemblies on insert)
+            val assembly = fragmentBuffer.getOrPut(fragmentId) {
+                while (fragmentBuffer.size >= MAX_PENDING_ASSEMBLIES) {
+                    val oldestKey = fragmentBuffer.keys.firstOrNull() ?: break
+                    fragmentBuffer.remove(oldestKey)
+                }
+                FragmentAssembly()
+            }
             assembly.fragments[fragmentNum] = fragPayload
             if (isFinal) {
                 assembly.totalExpected = fragmentNum + 1
@@ -175,14 +188,17 @@ class MoshConnection(
                 assembly.fragments.size == assembly.totalExpected
             ) {
                 val full = ByteArrayOutputStream()
+                var complete = true
                 for (i in 0 until assembly.totalExpected) {
-                    full.write(assembly.fragments[i] ?: continue)
+                    val part = assembly.fragments[i]
+                    if (part == null) {
+                        complete = false
+                        break
+                    }
+                    full.write(part)
                 }
                 fragmentBuffer.remove(fragmentId)
-                // Evict old incomplete assemblies
-                if (fragmentBuffer.size > MAX_PENDING_ASSEMBLIES) {
-                    fragmentBuffer.keys.firstOrNull()?.let { fragmentBuffer.remove(it) }
-                }
+                if (!complete) continue
                 return try {
                     val decompressed = zlibDecompress(full.toByteArray())
                     TransportInstruction.parseFrom(decompressed)
@@ -191,63 +207,66 @@ class MoshConnection(
                 }
             }
         }
+        return null
     }
 
     /**
      * Recreate the UDP socket to recover from network changes (IP roaming).
-     * The old socket may be bound to a defunct interface; a fresh socket
-     * from the same [socketProvider] inherits the same transport choice
-     * (raw UDP for direct sessions, tunneled UDP for tunneled sessions —
-     * see #164).
-     *
-     * Called from the send loop. The receive loop is normally blocked in
-     * `socket.receive()` on the old socket; closing it makes that call
-     * throw (e.g. `SocketException("Socket closed")` for AndroidUdpAdapter,
-     * or an `IOException` from the bridge layer for tunneled adapters).
-     * The receive loop catches the exception, continues, and re-reads
-     * `this.socket` on the next iteration — which, because the field is
-     * @Volatile and the close → replace is serialized under [socketLock],
-     * is guaranteed to be the new socket.
-     *
-     * Concurrent sends during the swap are held on [socketLock] so a send
-     * never fires a packet into a socket the receive thread has just
-     * released. Under normal operation the lock is uncontended.
      */
     fun rebindSocket() {
         synchronized(socketLock) {
+            if (closed) return
             try { socket.close() } catch (_: Exception) {}
             socket = socketProvider.create()
         }
     }
 
     override fun close() {
-        socket.close()
-        deflater.end()
-        inflater.end()
+        synchronized(socketLock) {
+            if (closed) return
+            closed = true
+            try { socket.close() } catch (_: Exception) {}
+        }
+        synchronized(deflateLock) {
+            try { deflater.end() } catch (_: Exception) {}
+        }
+        synchronized(inflateLock) {
+            try { inflater.end() } catch (_: Exception) {}
+        }
     }
 
-    private fun zlibCompress(data: ByteArray): ByteArray {
+    private fun zlibCompress(data: ByteArray): ByteArray = synchronized(deflateLock) {
+        if (closed) throw IllegalStateException("MoshConnection is closed")
         deflater.reset()
         deflater.setInput(data)
         deflater.finish()
         val out = ByteArrayOutputStream(data.size)
         while (!deflater.finished()) {
             val n = deflater.deflate(deflateBuf)
-            out.write(deflateBuf, 0, n)
+            if (n > 0) out.write(deflateBuf, 0, n)
         }
-        return out.toByteArray()
+        out.toByteArray()
     }
 
-    private fun zlibDecompress(data: ByteArray): ByteArray {
+    private fun zlibDecompress(data: ByteArray): ByteArray = synchronized(inflateLock) {
+        if (closed) throw IllegalStateException("MoshConnection is closed")
         inflater.reset()
         inflater.setInput(data)
-        val out = ByteArrayOutputStream(data.size * 2)
+        val out = ByteArrayOutputStream(minOf(data.size * 2, MAX_DECOMPRESSED_BYTES))
+        var total = 0
         while (!inflater.finished()) {
             val n = inflater.inflate(inflateBuf)
-            if (n == 0 && inflater.needsInput()) break
+            if (n == 0) {
+                if (inflater.needsInput() || inflater.needsDictionary()) break
+                continue
+            }
+            total += n
+            if (total > MAX_DECOMPRESSED_BYTES) {
+                throw IllegalStateException("Decompressed mosh payload exceeded limit ($MAX_DECOMPRESSED_BYTES bytes)")
+            }
             out.write(inflateBuf, 0, n)
         }
-        return out.toByteArray()
+        out.toByteArray()
     }
 
     companion object {
@@ -257,5 +276,6 @@ class MoshConnection(
         const val MAX_FRAG_PAYLOAD = 1194
         const val RECV_BUF_SIZE = 2048
         const val MAX_PENDING_ASSEMBLIES = 16
+        const val MAX_DECOMPRESSED_BYTES = 4 * 1024 * 1024
     }
 }

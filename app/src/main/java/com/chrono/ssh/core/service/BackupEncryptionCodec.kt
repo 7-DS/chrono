@@ -56,6 +56,10 @@ object BackupEncryptionCodec {
         } finally {
             spec.clearPassword()
         }
-        return SecretKeySpec(encoded, "AES")
+        return try {
+            SecretKeySpec(encoded, "AES")
+        } finally {
+            encoded.fill(0)
+        }
     }
 }

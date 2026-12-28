@@ -10,6 +10,7 @@ import kotlinx.coroutines.withContext
 
 class WakeOnLanSender {
     suspend fun wake(config: WakeOnLanConfig, port: Int = 9, repeats: Int = 3) = withContext(Dispatchers.IO) {
+        require(port in 1..65535) { "Wake-on-LAN port must be between 1 and 65535." }
         val packetBytes = magicPacket(config)
         val address = InetAddress.getByName(config.broadcastAddress)
         DatagramSocket().use { socket ->
