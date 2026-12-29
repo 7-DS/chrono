@@ -558,25 +558,30 @@ private fun ServerOverviewCard(
 @Composable
 private fun ServerCardGlyph(server: ServerProfile) {
     val context = LocalContext.current
-    val customLogo = remember(server.customLogoUri) {
-        server.customLogoUri?.let { uriText ->
-            runCatching {
-                val uri = Uri.parse(uriText)
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream, null, bounds)
-                }
-                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@let null
-                var sampleSize = 1
-                val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-                while (maxDim / sampleSize > 192) {
-                    sampleSize *= 2
-                }
-                val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream, null, opts)?.asImageBitmap()
-                }
-            }.getOrNull()
+    val customLogo by androidx.compose.runtime.produceState<androidx.compose.ui.graphics.ImageBitmap?>(
+        initialValue = null,
+        key1 = server.customLogoUri
+    ) {
+        value = server.customLogoUri?.let { uriText ->
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    val uri = Uri.parse(uriText)
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, bounds)
+                    }
+                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
+                    var sampleSize = 1
+                    val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+                    while (maxDim / sampleSize > 192) {
+                        sampleSize *= 2
+                    }
+                    val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, opts)?.asImageBitmap()
+                    }
+                }.getOrNull()
+            }
         }
     }
     Box(
@@ -585,9 +590,10 @@ private fun ServerCardGlyph(server: ServerProfile) {
             .clip(androidx.compose.foundation.shape.RoundedCornerShape(6.dp)),
         contentAlignment = Alignment.Center
     ) {
-        if (customLogo != null) {
+        val logo = customLogo
+        if (logo != null) {
             Image(
-                bitmap = customLogo,
+                bitmap = logo,
                 contentDescription = null,
                 modifier = Modifier.size(34.dp),
                 contentScale = ContentScale.Crop

@@ -47,7 +47,8 @@ object RcloneConfigParser {
             params = mutableMapOf()
         }
 
-        for (raw in text.lineSequence()) {
+        val normalizedText = text.removePrefix("\uFEFF")
+        for (raw in normalizedText.lineSequence()) {
             val line = raw.trim()
             if (line.isEmpty()) continue
             if (line.startsWith("#") || line.startsWith(";")) continue
@@ -74,11 +75,11 @@ object RcloneConfigParser {
         val root = JSONObject(json)
         return root.keys().asSequence().mapNotNull { name ->
             val section = root.optJSONObject(name) ?: return@mapNotNull null
-            val type = section.optString("type", "")
+            val type = if (section.isNull("type")) "" else section.optString("type", "")
             val params = linkedMapOf<String, String>()
             section.keys().forEach { key ->
                 if (!key.equals("type", ignoreCase = true)) {
-                    params[key] = section.optString(key, "")
+                    params[key] = if (section.isNull(key)) "" else section.optString(key, "")
                 }
             }
             ParsedRemote(name, type, params)

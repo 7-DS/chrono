@@ -16,12 +16,17 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         CrashLogStore.install(applicationContext)
         enableEdgeToEdge()
-        hostShareLink.value = hostShareLinkFrom(intent)
+        if (savedInstanceState == null) {
+            hostShareLink.value = hostShareLinkFrom(intent)
+        }
         setContent {
             ChronoSSHApp(
                 inboundHostShareLink = hostShareLink.value,
                 onInboundHostShareLinkConsumed = { payload ->
-                    if (hostShareLink.value == payload) hostShareLink.value = null
+                    if (hostShareLink.value == payload) {
+                        hostShareLink.value = null
+                        intent?.data = null
+                    }
                 }
             )
         }

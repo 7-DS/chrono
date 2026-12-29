@@ -130,27 +130,30 @@ fun SettingsScreen(
     var activeSection by remember { mutableStateOf<SettingsSection?>(null) }
     var diagnosticsOpen by remember { mutableStateOf(false) }
     var backupStatus by remember { mutableStateOf<String?>(null) }
-    var importWillMerge by remember { mutableStateOf(false) }
+    var importWillMerge by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     var pendingExportText by remember { mutableStateOf<String?>(null) }
+    var exportExpectsEncrypted by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     var encryptExportOpen by remember { mutableStateOf(false) }
     var pendingEncryptedImport by remember { mutableStateOf<String?>(null) }
     var hostShareImportOpen by remember { mutableStateOf(false) }
     var pinDialogMode by remember { mutableStateOf<PinDialogMode?>(null) }
     var securityStatus by remember { mutableStateOf<String?>(null) }
     var headingFontStatus by remember { mutableStateOf<String?>(null) }
-    var pendingHeadingFontTarget by remember { mutableStateOf<HeadingFontTarget?>(null) }
+    var pendingHeadingFontTargetName by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
+    val currentSettings by androidx.compose.runtime.rememberUpdatedState(settings)
     val headingFontLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val target = pendingHeadingFontTarget
-        pendingHeadingFontTarget = null
+        val target = pendingHeadingFontTargetName?.let { name -> HeadingFontTarget.values().firstOrNull { it.name == name } }
+        pendingHeadingFontTargetName = null
         if (uri == null || target == null) return@rememberLauncherForActivityResult
         scope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) { importHeadingFont(context, uri, target) }
-            }.onSuccess { path ->
-                onSettingsChange(settings.withHeadingFontPath(target, path))
+            try {
+                val path = withContext(Dispatchers.IO) { importHeadingFont(context, uri, target) }
+                onSettingsChange(currentSettings.withHeadingFontPath(target, path))
                 headingFontStatus = "${target.label} heading font imported."
-            }.onFailure {
-                headingFontStatus = "Font import failed: ${it.message ?: it::class.java.simpleName}"
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                headingFontStatus = "Font import failed: ${error.message ?: error::class.java.simpleName}"
             }
         }
     }
@@ -170,20 +173,31 @@ fun SettingsScreen(
         }
     }
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        val exportPayload = pendingExportText ?: backupContent
+        val expectsEncrypted = exportExpectsEncrypted
+        val queuedText = pendingExportText
+        exportExpectsEncrypted = false
         pendingExportText = null
+        if (uri == null) return@rememberLauncherForActivityResult
+        val exportPayload = when {
+            queuedText != null -> queuedText
+            expectsEncrypted -> {
+                backupStatus = "Encrypted export was interrupted. Please retry exporting."
+                return@rememberLauncherForActivityResult
+            }
+            else -> backupContent
+        }
         scope.launch {
-            runCatching {
+            try {
                 withContext(Dispatchers.IO) {
                     context.contentResolver.openOutputStream(uri)?.use { output ->
                         output.write(exportPayload.toByteArray(Charsets.UTF_8))
                     } ?: error("Could not create backup file.")
                 }
-            }.onSuccess {
                 backupStatus = "Backup exported."
-            }.onFailure {
-                backupStatus = "Export failed: ${it.message ?: it::class.java.simpleName}"
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                backupStatus = "Export failed: ${error.message ?: error::class.java.simpleName}"
             }
         }
     }
@@ -192,7 +206,7 @@ fun SettingsScreen(
         scope.launch {
             runCatching {
                 withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    context.contentResolver.openInputStream(uri)?.use { readBoundedSettingsText(it) }.orEmpty()
                 }
             }.map { text ->
                 if (BackupEncryptionCodec.isEncrypted(text)) {
@@ -251,7 +265,7 @@ fun SettingsScreen(
         scope.launch {
             runCatching {
                 withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    context.contentResolver.openInputStream(uri)?.use { readBoundedSettingsText(it) }.orEmpty()
                 }
             }.onSuccess { text ->
                 backupStatus = onImportOpenSshConfig(text)
@@ -354,7 +368,7 @@ fun SettingsScreen(
                     onSettingsChange = onSettingsChange,
                     onSelectionPageChange = onSelectionPageChange,
                     onImportHeadingFont = { target ->
-                        pendingHeadingFontTarget = target
+                        pendingHeadingFontTargetName = target.name
                         headingFontLauncher.launch(arrayOf("font/ttf", "font/otf", "application/x-font-ttf", "application/x-font-otf", "application/octet-stream"))
                     },
                     onClearHeadingFont = { target ->
@@ -396,6 +410,7 @@ fun SettingsScreen(
                 SettingsSection.Backups -> BackupSettings(
                     backupStatus = backupStatus,
                     onExport = {
+                        exportExpectsEncrypted = false
                         pendingExportText = backupContent
                         exportLauncher.launch("ChronoSSH-${System.currentTimeMillis()}.chronossh")
                     },
@@ -437,6 +452,7 @@ fun SettingsScreen(
                             BackupEncryptionCodec.encryptToString(backupContent, passChars)
                         }
                     }.onSuccess { encrypted ->
+                        exportExpectsEncrypted = true
                         pendingExportText = encrypted
                         encryptExportOpen = false
                         exportLauncher.launch("ChronoSSH-${System.currentTimeMillis()}.chronossh.enc")
@@ -1195,21 +1211,45 @@ private fun importHeadingFont(context: android.content.Context, uri: Uri, target
     require(extension == "ttf" || extension == "otf") { "Choose a .ttf or .otf font." }
     val dir = File(context.filesDir, "heading-fonts").apply { mkdirs() }
     val output = File(dir, "${target.name.lowercase()}.$extension")
+    val temp = File(dir, "${output.name}.tmp-${java.util.UUID.randomUUID()}")
     var total = 0L
-    context.contentResolver.openInputStream(uri)?.use { input ->
-        output.outputStream().use { out ->
-            val buffer = ByteArray(8192)
-            while (true) {
-                val read = input.read(buffer)
-                if (read < 0) break
-                total += read
-                require(total <= 8L * 1024L * 1024L) { "Font is larger than 8 MB." }
-                out.write(buffer, 0, read)
+    try {
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            temp.outputStream().use { out ->
+                val buffer = ByteArray(8192)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    total += read
+                    require(total <= 8L * 1024L * 1024L) { "Font is larger than 8 MB." }
+                    out.write(buffer, 0, read)
+                }
             }
+        } ?: error("Could not open selected font.")
+        require(total > 0L && temp.length() > 0L) { "Selected font was empty." }
+        if (!temp.renameTo(output)) {
+            temp.copyTo(output, overwrite = true)
         }
-    } ?: error("Could not open selected font.")
-    require(output.length() > 0L) { "Selected font was empty." }
+        val altExt = if (extension == "ttf") "otf" else "ttf"
+        runCatching { File(dir, "${target.name.lowercase()}.$altExt").delete() }
+    } finally {
+        if (temp.exists()) runCatching { temp.delete() }
+    }
     return output.absolutePath
+}
+
+private fun readBoundedSettingsText(input: java.io.InputStream, maxBytes: Long = 8L * 1024L * 1024L): String {
+    val out = java.io.ByteArrayOutputStream()
+    val buffer = ByteArray(8192)
+    var total = 0L
+    while (true) {
+        val read = input.read(buffer)
+        if (read < 0) break
+        total += read
+        require(total <= maxBytes) { "Selected file is larger than ${maxBytes / (1024L * 1024L)} MB." }
+        out.write(buffer, 0, read)
+    }
+    return out.toString(Charsets.UTF_8.name())
 }
 
 @Composable

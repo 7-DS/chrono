@@ -12,6 +12,11 @@ object Initializer {
         ClientInit(session.config.shared).encode(session.outputStream)
 
         val serverInit = ServerInit.decode(session.inputStream)
+        if (serverInit.framebufferWidth !in 1..8192 || serverInit.framebufferHeight !in 1..8192) {
+            throw HandshakingFailedException(
+                "Invalid VNC framebuffer dimensions: ${serverInit.framebufferWidth}x${serverInit.framebufferHeight}",
+            )
+        }
         session.serverInit = serverInit
         session.framebufferWidth = serverInit.framebufferWidth
         session.framebufferHeight = serverInit.framebufferHeight

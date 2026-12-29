@@ -18,17 +18,17 @@ data class ProtocolVersion(val major: Int, val minor: Int) : Encodable {
     fun atLeast(maj: Int, min: Int) = major > maj || (major == maj && minor >= min)
 
     override fun encode(out: OutputStream) {
-        out.write("RFB %03d.%03d\n".format(major, minor).toByteArray(Charsets.US_ASCII))
+        out.write(String.format(java.util.Locale.US, "RFB %03d.%03d\n", major, minor).toByteArray(Charsets.US_ASCII))
         out.flush()
     }
 
     companion object {
-        private val PATTERN = Regex("RFB (\\d{3})\\.(\\d{3})")
+        private val PATTERN = Regex("^RFB (\\d{3})\\.(\\d{3})\\n$")
         fun decode(input: InputStream): ProtocolVersion {
             val buf = ByteArray(12)
             DataInputStream(input).readFully(buf)
             val str = String(buf, Charsets.US_ASCII)
-            val match = PATTERN.find(str) ?: throw VncException("Invalid protocol: $str")
+            val match = PATTERN.matchEntire(str) ?: throw VncException("Invalid protocol: $str")
             return ProtocolVersion(match.groupValues[1].toInt(), match.groupValues[2].toInt())
         }
     }
@@ -202,7 +202,8 @@ class PointerEvent(
 class ClientCutText(private val text: String) : Encodable {
     override fun encode(out: OutputStream) {
         val d = DataOutputStream(out)
-        val bytes = text.toByteArray(Charsets.ISO_8859_1)
+        val raw = text.toByteArray(Charsets.ISO_8859_1)
+        val bytes = if (raw.size > MAX_VNC_CUT_TEXT_BYTES) raw.copyOf(MAX_VNC_CUT_TEXT_BYTES) else raw
         d.writeByte(6) // message type
         d.write(ByteArray(3)) // padding
         d.writeInt(bytes.size)
@@ -253,7 +254,9 @@ data class SetColorMapEntries(val firstColor: Int, val colors: List<ColorMapEntr
             d.readUnsignedByte() // padding
             val first = d.readUnsignedShort()
             val count = d.readUnsignedShort()
-            val colors = (0 until count).map { ColorMapEntry.decode(input) }
+            val colors = List(count) {
+                ColorMapEntry(d.readUnsignedShort(), d.readUnsignedShort(), d.readUnsignedShort())
+            }
             return SetColorMapEntries(first, colors)
         }
     }

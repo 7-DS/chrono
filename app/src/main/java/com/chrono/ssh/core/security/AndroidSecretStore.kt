@@ -23,8 +23,8 @@ class AndroidSecretStore(context: Context) : SecretStore {
         cipher.init(Cipher.ENCRYPT_MODE, secretKey())
         val encrypted = cipher.doFinal(clearText)
         val safeLabel = label
-            .lowercase()
-            .map { if (it.isLetterOrDigit()) it else '-' }
+            .lowercase(java.util.Locale.ROOT)
+            .map { if (it in 'a'..'z' || it in '0'..'9') it else '-' }
             .joinToString("")
             .replace(Regex("-+"), "-")
             .trim('-')

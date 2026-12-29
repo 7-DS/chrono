@@ -393,4 +393,65 @@ class FunctionalFixesSafetyTest {
             LocalProotRuntime.deleteTreeSafely(tempRoot)
         }
     }
+
+    @Test
+    fun rcloneConfigParserStripsBom() {
+        val parsed = com.chrono.ssh.core.rclone.RcloneConfigParser.parse("\uFEFF[gdrive]\ntype = drive\n")
+        assertTrue(parsed is com.chrono.ssh.core.rclone.RcloneConfigParseResult.Success)
+        val remotes = (parsed as com.chrono.ssh.core.rclone.RcloneConfigParseResult.Success).remotes
+        assertEquals(1, remotes.size)
+        assertEquals("gdrive", remotes.first().name)
+        assertEquals("drive", remotes.first().type)
+    }
+
+    @Test
+    fun metricFormattersHandleDashNoSpaceAndIecUnits() {
+        assertEquals("5.00 G", MetricFormatters.homeUsageOrRateLabel("--", "5.00 G"))
+        assertEquals("512.00" to "B/s", MetricFormatters.amountAndUnitLabel("512B/s"))
+        assertTrue(MetricFormatters.isTinyRateLabel("512 KiB/s".replace("512", "0.5")))
+        assertEquals("1.00" to "M/s", MetricFormatters.amountAndUnitLabel("1.00 MiB/s"))
+        assertTrue(MetricFormatters.rateMagnitude("512B/s") > 0f)
+    }
+
+    @Test
+    fun vncProtocolVersionUsesAsciiDigitsAndClientCutTextIsBounded() {
+        val prevLocale = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale("ar", "EG"))
+            val out = java.io.ByteArrayOutputStream()
+            com.chrono.ssh.core.vnc.protocol.ProtocolVersion(3, 8).encode(out)
+            assertEquals("RFB 003.008\n", out.toString(Charsets.US_ASCII.name()))
+        } finally {
+            java.util.Locale.setDefault(prevLocale)
+        }
+
+        val badHeader = runCatching {
+            com.chrono.ssh.core.vnc.protocol.ProtocolVersion.decode(
+                java.io.ByteArrayInputStream("RFB 003.008X".toByteArray(Charsets.US_ASCII))
+            )
+        }
+        assertTrue(badHeader.isFailure)
+
+        val hugeCut = java.io.ByteArrayOutputStream()
+        com.chrono.ssh.core.vnc.protocol.ClientCutText("A".repeat(4 * 1024 * 1024 + 100)).encode(hugeCut)
+        val encoded = hugeCut.toByteArray()
+        assertEquals(8 + 4 * 1024 * 1024, encoded.size)
+    }
+
+    @Test
+    fun backupSettingsImportPreservesUnexportedFields() {
+        val existing = com.chrono.ssh.core.model.AppSettings(
+            themeModeName = "System",
+            themeFamilyId = "default",
+            appAccentColorHex = "#33AAFF",
+            homeHeadingFontPath = "/data/user/0/com.chrono.ssh/files/heading-fonts/home.ttf",
+            serverCardLatencyVisible = false
+        )
+        val fields = listOf("Dark", "default", "14", "12000", "Block", "Tokyo Night", "JetBrains Mono", "true", "true")
+        val imported = com.chrono.ssh.core.data.BackupSettingsImportPolicy.importedSettings(fields, existing)
+        checkNotNull(imported)
+        assertEquals("#33AAFF", imported.appAccentColorHex)
+        assertEquals("/data/user/0/com.chrono.ssh/files/heading-fonts/home.ttf", imported.homeHeadingFontPath)
+        assertEquals(false, imported.serverCardLatencyVisible)
+    }
 }

@@ -151,6 +151,9 @@ class SshjTransport(
             val active = connection
             authenticate(active.client, profile, credential, privateKeyPassphrase)
             SshjExecSession(profile.id, active)
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            connection?.close()
+            throw error
         } catch (error: Exception) {
             connection?.close()
             throw mapSshError("SSH exec connect failed for ${profile.host}:${profile.port}", error)
@@ -182,6 +185,9 @@ class SshjTransport(
                 sshSession.writeTerminal("${profile.startupCommand}\n")
             }
             sshSession
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            connection?.close()
+            throw error
         } catch (error: Exception) {
             connection?.close()
             throw mapSshError("SSH connect failed for ${profile.host}:${profile.port}", error)
@@ -200,12 +206,14 @@ class SshjTransport(
             connection = active
             authenticate(active.client, profile, credential, privateKeyPassphrase)
             val bootstrap = runMoshServer(active.client, profile)
-            connection = null
             MoshShellSession(
                 serverId = profile.id,
                 bootstrap = bootstrap,
                 bootstrapConnection = active
-            )
+            ).also { connection = null }
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            connection?.close()
+            throw error
         } catch (error: Exception) {
             connection?.close()
             throw mapSshError("Mosh connect failed for ${profile.host}:${profile.port}", error)
@@ -225,12 +233,14 @@ class SshjTransport(
             connection = active
             authenticate(active.client, sshProfile, credential, privateKeyPassphrase)
             val bootstrap = runEtTerminal(active.client, profile)
-            connection = null
             EtShellSession(
                 serverId = profile.id,
                 bootstrap = bootstrap,
                 bootstrapConnection = active
-            )
+            ).also { connection = null }
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            connection?.close()
+            throw error
         } catch (error: Exception) {
             connection?.close()
             throw mapSshError("ET connect failed for ${profile.host}:${profile.port}", error)
@@ -271,6 +281,9 @@ class SshjTransport(
                 sftp = active.client.newSFTPClient(),
                 downloadDir = File(appContext.cacheDir, "sftp-downloads").apply { mkdirs() }
             )
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            connection?.close()
+            throw error
         } catch (error: Exception) {
             connection?.close()
             throw mapSshError("SFTP connect failed for ${profile.host}:${profile.port}", error)
@@ -295,6 +308,9 @@ class SshjTransport(
                 connection = active,
                 cacheDir = File(appContext.cacheDir, "scp-transfers").apply { mkdirs() }
             )
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            connection?.close()
+            throw error
         } catch (error: Exception) {
             connection?.close()
             throw mapSshError("SCP connect failed for ${profile.host}:${profile.port}", error)
@@ -396,6 +412,10 @@ class SshjTransport(
                 boundAddress = "${rule.localHost}:$boundPort",
                 lastMessage = "Forwarding ${rule.localHost}:$boundPort to ${rule.remoteHost}:${rule.remotePort}"
             )
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            forwards.remove(rule.id)
+            connection?.close()
+            throw error
         } catch (error: Exception) {
             forwards.remove(rule.id)
             connection?.close()
@@ -458,6 +478,10 @@ class SshjTransport(
                 boundAddress = "${bound.address}:${bound.port}",
                 lastMessage = "Forwarding ${bound.address}:${bound.port} to ${rule.localHost}:${rule.localPort}"
             )
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            forwards.remove(rule.id)
+            connection?.close()
+            throw error
         } catch (error: Exception) {
             forwards.remove(rule.id)
             connection?.close()
@@ -532,6 +556,10 @@ class SshjTransport(
                 boundAddress = "${rule.localHost}:$boundPort",
                 lastMessage = "SOCKS5 proxy listening on ${rule.localHost}:$boundPort"
             )
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            forwards.remove(rule.id)
+            connection?.close()
+            throw error
         } catch (error: Exception) {
             forwards.remove(rule.id)
             connection?.close()

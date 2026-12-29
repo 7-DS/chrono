@@ -106,7 +106,7 @@ class RcloneClient(context: Context) {
             ProviderInfo(
                 name = p.getString("Name"),
                 description = p.getString("Description"),
-                prefix = p.optString("Prefix", ""),
+                prefix = p.optStringNonNull("Prefix", ""),
                 options = parseOptions(p.optJSONArray("Options")),
             )
         }
@@ -182,8 +182,8 @@ class RcloneClient(context: Context) {
                 name = item.getString("Name"),
                 path = item.getString("Path"),
                 size = item.optLong("Size", 0),
-                mimeType = item.optString("MimeType", ""),
-                modTime = item.optString("ModTime", ""),
+                mimeType = item.optStringNonNull("MimeType", ""),
+                modTime = item.optStringNonNull("ModTime", ""),
                 isDir = item.optBoolean("IsDir", false),
             )
         }
@@ -343,7 +343,7 @@ class RcloneClient(context: Context) {
             errors = result.optInt("errors", 0),
             deletes = result.optInt("deletes", 0),
             deletedDirs = result.optInt("deletedDirs", 0),
-            lastError = result.optString("lastError", ""),
+            lastError = result.optStringNonNull("lastError", ""),
         )
     }
     /**
@@ -366,9 +366,9 @@ class RcloneClient(context: Context) {
             buildList {
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
-                    val err = o.optString("error", "")
+                    val err = o.optStringNonNull("error", "")
                     if (err.isNotEmpty()) {
-                        add(TransferError(name = o.optString("name", ""), error = err))
+                        add(TransferError(name = o.optStringNonNull("name", ""), error = err))
                     }
                 }
             }
@@ -427,7 +427,7 @@ class RcloneClient(context: Context) {
             jobId = jobId,
             finished = result.optBoolean("finished", false),
             success = result.optBoolean("success", false),
-            error = result.optString("error", "").ifEmpty { null },
+            error = result.optStringNonNull("error", "").ifEmpty { null },
             duration = result.optDouble("duration", 0.0),
         )
     }
@@ -461,7 +461,7 @@ class RcloneClient(context: Context) {
         val result = RcloneBridge.startMediaServer(remote, preferredPort.toLong())
         if (!result.isOk) {
             val error = try {
-                JSONObject(result.output).optString("error", result.output)
+                JSONObject(result.output).optStringNonNull("error", result.output)
             } catch (_: Exception) {
                 result.output
             }
@@ -480,7 +480,7 @@ class RcloneClient(context: Context) {
         val json = runCatching { JSONObject(result.output) }.getOrNull() ?: return null
         val port = json.optInt("port", 0)
         if (port == 0) return null
-        val running = json.optString("remote", "")
+        val running = json.optStringNonNull("remote", "")
         return if (running == remote) port else null
     }
     /** Stop the local media streaming HTTP server if running. */
@@ -546,7 +546,7 @@ class RcloneClient(context: Context) {
         val result = RcloneBridge.rpc(method, params.toString())
         if (!result.isOk) {
             val error = try {
-                JSONObject(result.output).optString("error", result.output)
+                JSONObject(result.output).optStringNonNull("error", result.output)
             } catch (_: Exception) {
                 result.output
             }
@@ -575,13 +575,13 @@ class RcloneClient(context: Context) {
             val o = arr.getJSONObject(i)
             ProviderOption(
                 name = o.getString("Name"),
-                help = o.optString("Help", ""),
-                provider = o.optString("Provider", ""),
+                help = o.optStringNonNull("Help", ""),
+                provider = o.optStringNonNull("Provider", ""),
                 default = scalarDefault(o),
                 required = o.optBoolean("Required", false),
                 isPassword = o.optBoolean("IsPassword", false),
                 advanced = o.optBoolean("Advanced", false),
-                type = o.optString("Type", "string"),
+                type = o.optStringNonNull("Type", "string"),
                 examples = parseExamples(o.optJSONArray("Examples")),
             )
         }
@@ -591,25 +591,25 @@ class RcloneClient(context: Context) {
         return (0 until arr.length()).map { i ->
             val e = arr.getJSONObject(i)
             ProviderOptionExample(
-                value = e.optString("Value", ""),
-                help = e.optString("Help", ""),
+                value = e.optStringNonNull("Value", ""),
+                help = e.optStringNonNull("Help", ""),
             )
         }
     }
     private fun parseConfigState(json: JSONObject): ConfigState {
         return ConfigState(
-            state = json.optString("State", ""),
+            state = json.optStringNonNull("State", ""),
             option = json.optJSONObject("Option")?.let { opt ->
                 ConfigOption(
-                    name = opt.optString("Name", ""),
-                    help = opt.optString("Help", ""),
+                    name = opt.optStringNonNull("Name", ""),
+                    help = opt.optStringNonNull("Help", ""),
                     default = scalarDefault(opt),
                     required = opt.optBoolean("Required", false),
                     isPassword = opt.optBoolean("IsPassword", false),
-                    type = opt.optString("Type", ""),
+                    type = opt.optStringNonNull("Type", ""),
                 )
             },
-            error = json.optString("error", ""),
+            error = json.optStringNonNull("error", ""),
         )
     }
 }

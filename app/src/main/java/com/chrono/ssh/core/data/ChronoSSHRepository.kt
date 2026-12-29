@@ -502,6 +502,7 @@ class ChronoSSHRepository(private val context: Context) {
     private val forwardRuntimeTokens = mutableMapOf<String, Long>()
     private var forwardRuntimeTokenCounter = 0L
     private val lastMetricDetailsAt = mutableMapOf<String, Long>()
+    @Volatile private var cachedAutoRefreshSeconds: Int? = null
     private val lastMetricsSkipDiagnosticAt = mutableMapOf<String, Long>()
     private val lastNoisyEventAt = mutableMapOf<String, Long>()
     val sshTransport: SshTransport = SshjTransport(
@@ -571,10 +572,11 @@ class ChronoSSHRepository(private val context: Context) {
 
     fun loadSettings(): AppSettings {
         return runCatching {
-            if (!settingsFile.exists()) {
-                return@runCatching defaultSettings()
+            val lines = synchronized(fileLock) {
+                if (!settingsFile.exists()) return@runCatching defaultSettings().also { cachedAutoRefreshSeconds = it.autoRefreshSeconds }
+                settingsFile.readLines()
             }
-            val values = settingsFile.readLines()
+            val values = lines
                 .mapNotNull { line ->
                     val splitAt = line.indexOf('=')
                     if (splitAt <= 0) null else line.take(splitAt) to unescape(line.drop(splitAt + 1))
@@ -634,16 +636,17 @@ class ChronoSSHRepository(private val context: Context) {
             )
             val cleanSettings = recoverAppLockAfterCrash(sanitizeLoadedSettings(loadedSettings))
             if (cleanSettings != loadedSettings) saveSettings(cleanSettings)
+            cachedAutoRefreshSeconds = cleanSettings.autoRefreshSeconds
             cleanSettings
         }.getOrElse {
-            val cleanSettings = defaultSettings()
-            saveSettings(cleanSettings)
-            cleanSettings
+            // Do not overwrite settings.v1.txt on transient read errors (preserves App Lock PIN).
+            defaultSettings()
         }
     }
 
     fun saveSettings(settings: AppSettings) {
         val cleanSettings = sanitizeLoadedSettings(settings)
+        cachedAutoRefreshSeconds = cleanSettings.autoRefreshSeconds
         runCatching {
             writeFileAtomically(
                 settingsFile,
@@ -828,7 +831,13 @@ class ChronoSSHRepository(private val context: Context) {
     suspend fun deleteServer(serverId: String) {
         val removedForwards = forwards.filter { it.serverId == serverId }
         removedForwards.forEach { forward ->
+            invalidateForwardRuntime(forward.id)
             runCatching { sshTransport.stopForward(forward.id) }
+        }
+        val removedTransfers = transfers.filter { it.serverId == serverId }
+        removedTransfers.forEach { transfer ->
+            TransferCancellationRegistry.cancel(transfer.id)
+            TransferCancellationRegistry.unregister(transfer.id)
         }
         val retainedServers = HostDeletionPolicy.removeServerAndProxyJumpReferences(servers, serverId)
         servers.clear()
@@ -841,9 +850,12 @@ class ChronoSSHRepository(private val context: Context) {
         snapshots.remove(serverId)
         metricHistory.remove(serverId)
         connectionEvents.remove(serverId)
-        collectingMetricsFor.remove(serverId)
+        synchronized(collectingMetricsFor) {
+            collectingMetricsFor.remove(serverId)
+        }
         lastMetricsAttemptAt.remove(serverId)
-        lastMetricsSkipDiagnosticAt.remove(serverId)
+        lastMetricDetailsAt.remove(serverId)
+        lastMetricsSkipDiagnosticAt.keys.removeAll { it.startsWith("$serverId|") }
         lastNoisyEventAt.keys.removeAll { it.startsWith("$serverId|") }
         saveServers()
         saveForwards()
@@ -1623,17 +1635,16 @@ class ChronoSSHRepository(private val context: Context) {
         synchronized(collectingMetricsFor) {
             if (server.id in collectingMetricsFor) return false
         }
-        val lastAttempt = lastMetricsAttemptAt[server.id]
-            ?: snapshots[server.id]?.collectedAtEpochMillis
-            ?: 0L
+        val snapshot = snapshots[server.id]
+        val recordedAttempt = lastMetricsAttemptAt[server.id]
+        val appSeconds = cachedAutoRefreshSeconds ?: loadSettings().autoRefreshSeconds
         val intervalMillis = ServerStatusRefreshPolicy.effectiveIntervalSeconds(
-            appSeconds = loadSettings().autoRefreshSeconds,
+            appSeconds = appSeconds,
             hostSeconds = server.monitoringConfig.pollIntervalSeconds
         ) * 1000L
-        val snapshot = snapshots[server.id]
         if (snapshot == null) return true
-        if (nowEpochMillis - lastAttempt < intervalMillis) return false
-        if (snapshot.uptime == "--") return true
+        if (recordedAttempt == null && snapshot.uptime == "--") return true
+        val lastAttempt = recordedAttempt ?: snapshot.collectedAtEpochMillis
         return nowEpochMillis - lastAttempt >= intervalMillis
     }
 
@@ -1862,18 +1873,29 @@ class ChronoSSHRepository(private val context: Context) {
             appendEvent(next.serverId, ConnectionEventLevel.Info, "Starting ${next.type.displayName()} forward ${next.routeLabel()}")
             val runtimeToken = nextForwardRuntimeToken(next.id)
             val onClosed = forwardClosedHandler(next, runtimeToken)
-            runCatching {
-                when (next.type) {
+            try {
+                val status = when (next.type) {
                     PortForwardType.Local -> sshTransport.startLocalForward(server, credential, next, onClosed)
                     PortForwardType.Remote -> sshTransport.startRemoteForward(server, credential, next, onClosed)
                     PortForwardType.DynamicSocks -> sshTransport.startDynamicSocksForward(server, credential, next, onClosed)
                 }
-            }.onSuccess { status ->
                 if (forwardRuntimeTokens[next.id] == runtimeToken) {
                     forwardStatuses[next.id] = status
                     appendEvent(next.serverId, ConnectionEventLevel.Success, status.lastMessage)
+                } else {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                        runCatching { sshTransport.stopForward(next.id) }
+                    }
                 }
-            }.onFailure { error ->
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                if (forwardRuntimeTokens[next.id] == runtimeToken) {
+                    invalidateForwardRuntime(next.id)
+                }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    runCatching { sshTransport.stopForward(next.id) }
+                }
+                throw error
+            } catch (error: Exception) {
                 if (forwardRuntimeTokens[next.id] == runtimeToken) {
                     setForwardFailed(next, error.message ?: error::class.java.simpleName)
                 }
@@ -2380,7 +2402,7 @@ class ChronoSSHRepository(private val context: Context) {
             // and passphrase refs instead of clobbering them with the import-required sentinel
             // (which would strand the stored secret and break auth after restart).
             val existing = stagedCredentials.firstOrNull { it.id == sanitized.id }
-            val merged = if (existing != null) {
+            val merged = if (existing != null && existing.type == sanitized.type) {
                 sanitized.copy(
                     encryptedPayloadRef = existing.encryptedPayloadRef,
                     passphraseRef = existing.passphraseRef,
@@ -2398,21 +2420,22 @@ class ChronoSSHRepository(private val context: Context) {
             // trusted entry for the same host/port with an identical fingerprint, keep that
             // trust rather than downgrading it to Unknown (which spams trust prompts on a
             // same-device export/import round-trip).
-            val existingTrusted = stagedKnownHosts.firstOrNull {
-                it.trusted &&
-                    it.host == sanitized.host &&
-                    it.port == sanitized.port &&
-                    it.fingerprint == sanitized.fingerprint
+            val normHost = sanitized.host.trim().trimEnd('.').lowercase()
+            val existing = stagedKnownHosts.firstOrNull {
+                it.id == sanitized.id ||
+                    (it.port == sanitized.port && it.host.trim().trimEnd('.').lowercase() == normHost)
             }
-            val merged = if (existingTrusted != null) {
-                existingTrusted.copy(
-                    algorithm = sanitized.algorithm.ifBlank { existingTrusted.algorithm },
-                    lastSeenEpochMillis = maxOf(existingTrusted.lastSeenEpochMillis, sanitized.lastSeenEpochMillis)
+            val merged = when {
+                existing != null && existing.fingerprint == sanitized.fingerprint -> existing.copy(
+                    algorithm = sanitized.algorithm.ifBlank { existing.algorithm },
+                    lastSeenEpochMillis = maxOf(existing.lastSeenEpochMillis, sanitized.lastSeenEpochMillis)
                 )
-            } else {
-                sanitized
+                existing != null && (existing.trusted || existing.trustState == HostKeyTrustState.Changed || existing.trustState == HostKeyTrustState.Rejected) -> {
+                    existing
+                }
+                else -> sanitized
             }
-            stagedKnownHosts.upsertByIdWithStats(existingTrusted?.id ?: merged.id, merged) { it.id }
+            stagedKnownHosts.upsertByIdWithStats(existing?.id ?: merged.id, merged) { it.id }
         }
         mergeStats += mergeDecoded(sections["snippets"].orEmpty(), ::decodeSnippet) { record ->
             val sanitized = BackupSnippetPolicy.sanitizeImportedMetadata(record)
@@ -2479,6 +2502,8 @@ class ChronoSSHRepository(private val context: Context) {
         sftpBookmarks.addAll(stagedSftpBookmarks)
         transfers.clear()
         transfers.addAll(stagedTransfers)
+        val stoppedForwardIds = forwardStatuses.keys - retainedForwardStatusIds
+        stoppedForwardIds.forEach(::invalidateForwardRuntime)
         forwardStatuses.keys.retainAll(retainedForwardStatusIds)
         val retainedServerIds = servers.map { it.id }.toSet()
         snapshots.keys.retainAll(retainedServerIds)
@@ -3321,7 +3346,7 @@ object BackupSettingsImportPolicy {
         val serverMetricNetworkColorHexIndex = serverCardNetworkModeIndex + 12
         val serverMetricLatencyColorHexIndex = serverCardNetworkModeIndex + 13
         val uptimeBackgroundMonitoringEnabledIndex = serverCardNetworkModeIndex + 14
-        return AppSettings(
+        return existing.copy(
             themeModeName = safeSettingToken(fields[0], "System"),
             themeFamilyId = safeSettingToken(fields[1], "default"),
             terminalFontSizeSp = fields[2].toIntOrNull()?.coerceIn(10, 24) ?: 14,

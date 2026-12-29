@@ -553,9 +553,7 @@ fun TerminalScreen(
         workspace.tmuxSelectedSession = null
         workspace.tmuxWindows = emptyList()
         workspace.tmuxWindowLoading = false
-        ctrlLatched = false
-        altLatched = false
-        shiftLatched = false
+        clearTerminalModifiers()
         keyboardController?.hide()
         terminalView?.clearKeyboardRequest()
         terminalView?.noteKeyboardHidden()
@@ -636,8 +634,8 @@ fun TerminalScreen(
         if (selectedServer.startupCommand.isNotBlank()) return
         workspace.tmuxScanInProgress = true
         val sessions = runCatching { TmuxSessionScanner(session).listSessions() }.getOrDefault(emptyList())
-        workspace.tmuxScanInProgress = false
         if (workspace.session !== session) return
+        workspace.tmuxScanInProgress = false
         workspace.tmuxSessions = sessions
         workspace.tmuxSelectedSession = null
         workspace.tmuxWindows = emptyList()
@@ -876,6 +874,14 @@ fun TerminalScreen(
                                 }
                             }
                         }
+                    }
+                }
+                val previousSession = workspace.session
+                if (previousSession != null && previousSession !== nextSession) {
+                    previousSession.setTerminalCloseHandler {}
+                    TerminalSessionRegistry.detach(workspaceKey, previousSession)
+                    withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                        runCatching { previousSession.close() }
                     }
                 }
                 workspace.session = nextSession
@@ -1794,31 +1800,37 @@ private fun SquircleSessionChip(
 @Composable
 private fun TerminalSessionLogo(server: ServerProfile, modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    val customLogo = remember(server.customLogoUri) {
-        server.customLogoUri?.let { uriText ->
-            runCatching {
-                val uri = Uri.parse(uriText)
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream, null, bounds)
-                }
-                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@let null
-                var sampleSize = 1
-                val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-                while (maxDim / sampleSize > 192) {
-                    sampleSize *= 2
-                }
-                val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream, null, opts)?.asImageBitmap()
-                }
-            }.getOrNull()
+    val customLogo by androidx.compose.runtime.produceState<androidx.compose.ui.graphics.ImageBitmap?>(
+        initialValue = null,
+        key1 = server.customLogoUri
+    ) {
+        value = server.customLogoUri?.let { uriText ->
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    val uri = Uri.parse(uriText)
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, bounds)
+                    }
+                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
+                    var sampleSize = 1
+                    val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+                    while (maxDim / sampleSize > 192) {
+                        sampleSize *= 2
+                    }
+                    val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, opts)?.asImageBitmap()
+                    }
+                }.getOrNull()
+            }
         }
     }
     Box(modifier.clip(RoundedCornerShape(7.dp)), contentAlignment = Alignment.Center) {
-        if (customLogo != null) {
+        val logo = customLogo
+        if (logo != null) {
             Image(
-                bitmap = customLogo,
+                bitmap = logo,
                 contentDescription = null,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop

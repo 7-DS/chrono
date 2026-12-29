@@ -48,15 +48,9 @@ object MetricFormatters {
 
     fun amountAndUnitLabel(label: String): Pair<String, String> {
         if (label.isBlank() || label == "--") return "--" to ""
-        val number = label.substringBefore(' ').toDoubleOrNull() ?: return label.take(4) to ""
-        val bytes = number * when {
-            label.contains("TB", ignoreCase = true) || label.contains(" T", ignoreCase = true) -> BYTES_PER_GIB.toDouble() * 1024.0
-            label.contains("GB", ignoreCase = true) || label.contains(" G", ignoreCase = true) -> BYTES_PER_GIB.toDouble()
-            label.contains("MB", ignoreCase = true) || label.contains(" M", ignoreCase = true) -> BYTES_PER_MIB.toDouble()
-            label.contains("KB", ignoreCase = true) || label.contains(" K", ignoreCase = true) -> BYTES_PER_KIB.toDouble()
-            else -> 1.0
-        }
-        val perSecond = label.contains("/s")
+        val parsed = parseByteLabel(label) ?: return label.take(4) to ""
+        val bytes = parsed.amount * parsed.unitMultiplier
+        val perSecond = parsed.perSecond
         val (scaled, unit) = when {
             bytes >= BYTES_PER_GIB.toDouble() * 1024.0 -> bytes / (BYTES_PER_GIB.toDouble() * 1024.0) to "T"
             bytes >= BYTES_PER_GIB.toDouble() -> bytes / BYTES_PER_GIB.toDouble() to "G"
@@ -88,32 +82,20 @@ object MetricFormatters {
 
     fun homeUsageOrRateLabel(rateLabel: String, totalLabel: String): String {
         return rateLabel
-            .takeUnless { isTinyRateLabel(it) }
+            .takeUnless { it.isBlank() || it == "--" || isTinyRateLabel(it) }
             ?: totalLabel.takeUnless { it == "--" }.orEmpty().ifBlank { "--" }
     }
 
     fun homeTotalOrRateLabel(rateLabel: String, totalLabel: String): String {
         return totalLabel
             .takeUnless { it == "--" || it == "0.00 B" }
-            ?: rateLabel.takeUnless { isTinyRateLabel(it) }.orEmpty().ifBlank { "--" }
+            ?: rateLabel.takeUnless { it.isBlank() || it == "--" || isTinyRateLabel(it) }.orEmpty().ifBlank { "--" }
     }
 
     fun rateMagnitude(label: String): Float {
-        if (label == "--") return 0f
-        val number = label.substringBefore(' ').toFloatOrNull() ?: return 0f
-        val multiplier = when {
-            label.contains("TB", ignoreCase = true) -> 1024f * 1024f
-            label.contains(" T", ignoreCase = true) -> 1024f * 1024f
-            label.contains("GB", ignoreCase = true) -> 1024f
-            label.contains(" G", ignoreCase = true) -> 1024f
-            label.contains("MB", ignoreCase = true) -> 1f
-            label.contains(" M", ignoreCase = true) -> 1f
-            label.contains("KB", ignoreCase = true) -> 1f / 1024f
-            label.contains(" K", ignoreCase = true) -> 1f / 1024f
-            label.contains(" B", ignoreCase = true) || label.endsWith("B", ignoreCase = true) -> 1f / (1024f * 1024f)
-            else -> 0f
-        }
-        return (number * multiplier).coerceIn(0f, 1f)
+        val parsed = parseByteLabel(label) ?: return 0f
+        val bytesPerSec = parsed.amount * parsed.unitMultiplier
+        return (bytesPerSec / BYTES_PER_MIB.toDouble()).toFloat().coerceIn(0f, 1f)
     }
 
     private fun pairLabel(usedBytes: Long, totalBytes: Long): String {
@@ -131,11 +113,11 @@ object MetricFormatters {
     private fun parseByteLabel(label: String): ParsedByteLabel? {
         val normalized = label.trim()
         if (normalized.isBlank() || normalized == "--") return null
-        val match = Regex("""^([0-9]+(?:\.[0-9]+)?)\s*([KMGT]?B?|[KMGT])(?:/s)?$""", RegexOption.IGNORE_CASE)
+        val match = Regex("""^([0-9]+(?:\.[0-9]+)?)\s*([KMGT]?i?B?)(?:/s)?$""", RegexOption.IGNORE_CASE)
             .find(normalized)
             ?: return null
         val amount = match.groupValues[1].toDoubleOrNull() ?: return null
-        val unit = match.groupValues[2].uppercase(Locale.US).ifBlank { "B" }.removeSuffix("B")
+        val unit = match.groupValues[2].uppercase(Locale.US).ifBlank { "B" }.removeSuffix("B").removeSuffix("I")
         val multiplier = when (unit) {
             "T" -> BYTES_PER_GIB.toDouble() * 1024.0
             "G" -> BYTES_PER_GIB.toDouble()

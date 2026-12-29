@@ -1549,13 +1549,19 @@ private fun TransferSection(
         activeOperation = "Opening ${entry.name}"
         scope.launch {
             try {
-                val buffer = ByteArrayOutputStream()
+                val limit = SftpTextFilePolicy.MaxEditableBytes
+                val buffer = object : ByteArrayOutputStream() {
+                    override fun write(b: Int) {
+                        if (size() + 1L > limit) throw IllegalStateException("Text editor supports files up to 256 K.")
+                        super.write(b)
+                    }
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        if (size() + len.toLong() > limit) throw IllegalStateException("Text editor supports files up to 256 K.")
+                        super.write(b, off, len)
+                    }
+                }
                 client.downloadTo(entry.path, entry.name, buffer)
                 val bytes = buffer.toByteArray()
-                if (bytes.size.toLong() > SftpTextFilePolicy.MaxEditableBytes) {
-                    browserStatus = "Text editor supports files up to 256 K."
-                    return@launch
-                }
                 val decoded = SftpTextFilePolicy.decodeEditableText(bytes).getOrElse { rejection ->
                     browserStatus = rejection.message ?: "Download this file; it cannot be opened as text."
                     return@launch
@@ -1565,6 +1571,8 @@ private fun TransferSection(
                 confirmTextEditDiscard = false
                 pendingTextEdit = PendingSftpTextEdit(server, entry)
                 browserStatus = "Editing ${entry.name}"
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
             } catch (error: Exception) {
                 dropActiveSftpClientIfNeeded(error)
                 browserStatus = sftpErrorMessage("Download", error, entry.path)
@@ -2024,7 +2032,8 @@ private fun TransferSection(
         DisposableEffect(clientForDispose) {
             onDispose {
                 if (clientForDispose != null) {
-                    scope.launch { runCatching { clientForDispose.close() } }
+                    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+                        .launch { runCatching { clientForDispose.close() } }
                 }
             }
         }
@@ -4102,20 +4111,30 @@ private fun CredentialsSection(
         val export = pendingExportPayload
         pendingExportPayload = null
         if (uri == null || export == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.openOutputStream(uri)?.use { output ->
-                output.write(export.second.toByteArray(Charsets.UTF_8))
-            } ?: error("Unable to create export file.")
-        }.onFailure { payloadError = "Export failed: ${it.message ?: it::class.java.simpleName}" }
+        scope.launch {
+            try {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { output ->
+                        output.write(export.second.toByteArray(Charsets.UTF_8))
+                    } ?: error("Unable to create export file.")
+                }
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                payloadError = "Export failed: ${error.message ?: error::class.java.simpleName}"
+            }
+        }
     }
 
-    fun loadPayload(credential: Credential, onLoaded: (String) -> Unit = {}) {
+    fun loadPayload(credential: Credential, reveal: Boolean = false, onLoaded: (String) -> Unit = {}) {
         payloadError = null
         scope.launch {
             try {
                 val payload = onLoadCredentialPayload(credential)
-                revealedPayload = payload
+                if (reveal) revealedPayload = payload
                 onLoaded(payload)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
             } catch (error: Exception) {
                 payloadError = error.message ?: error::class.java.simpleName
             }
@@ -4344,7 +4363,7 @@ private fun CredentialsSection(
                 revealedPayload = null
                 payloadError = null
             },
-            onReveal = { loadPayload(credential) },
+            onReveal = { loadPayload(credential, reveal = true) },
             onCopy = {
                 loadPayload(credential) { payload ->
                     clipboard.setText(AnnotatedString(payload))
