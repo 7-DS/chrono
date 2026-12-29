@@ -771,13 +771,14 @@ fun ChronoSSHApp(
         val config = server.wakeOnLan ?: return
         scope.launch {
             repository.appendEvent(server.id, ConnectionEventLevel.Info, "Sending Wake-on-LAN packet to ${config.macAddress} via ${config.broadcastAddress}.")
-            runCatching { wakeOnLanSender.wake(config) }
-                .onSuccess {
-                    repository.appendEvent(server.id, ConnectionEventLevel.Success, "Wake-on-LAN packet sent.")
-                }
-                .onFailure { error ->
-                    repository.appendEvent(server.id, ConnectionEventLevel.Error, "Wake-on-LAN failed: ${error.message ?: error::class.java.simpleName}")
-                }
+            try {
+                wakeOnLanSender.wake(config)
+                repository.appendEvent(server.id, ConnectionEventLevel.Success, "Wake-on-LAN packet sent.")
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                repository.appendEvent(server.id, ConnectionEventLevel.Error, "Wake-on-LAN failed: ${error.message ?: error::class.java.simpleName}")
+            }
         }
     }
 
@@ -1402,7 +1403,7 @@ fun ChronoSSHApp(
                             },
                             onAddPrivateKeyCredential = { label, secret, passphrase, savePassphrase ->
                                 scope.launch {
-                                    runCatching {
+                                    try {
                                         repository.upsertCredentialDraft(
                                             existingId = null,
                                             label = label,
@@ -1411,7 +1412,9 @@ fun ChronoSSHApp(
                                             passphrase = passphrase,
                                             savePassphrase = savePassphrase
                                         )
-                                    }.onFailure { error ->
+                                    } catch (error: kotlinx.coroutines.CancellationException) {
+                                        throw error
+                                    } catch (error: Exception) {
                                         repository.appendEvent(
                                             "vault",
                                             ConnectionEventLevel.Error,
@@ -1422,7 +1425,7 @@ fun ChronoSSHApp(
                             },
                             onReplaceCredentialSecret = { credential, secret, passphrase, savePassphrase ->
                                 scope.launch {
-                                    runCatching {
+                                    try {
                                         repository.upsertCredentialDraft(
                                             existingId = credential.id,
                                             label = credential.label,
@@ -1431,7 +1434,9 @@ fun ChronoSSHApp(
                                             passphrase = passphrase,
                                             savePassphrase = savePassphrase
                                         )
-                                    }.onFailure { error ->
+                                    } catch (error: kotlinx.coroutines.CancellationException) {
+                                        throw error
+                                    } catch (error: Exception) {
                                         repository.appendEvent(
                                             credential.id,
                                             ConnectionEventLevel.Error,
@@ -1542,7 +1547,7 @@ fun ChronoSSHApp(
                             },
                             onAddPrivateKeyCredential = { label, secret, passphrase, savePassphrase ->
                                 scope.launch {
-                                    runCatching {
+                                    try {
                                         repository.upsertCredentialDraft(
                                             existingId = null,
                                             label = label,
@@ -1551,7 +1556,9 @@ fun ChronoSSHApp(
                                             passphrase = passphrase,
                                             savePassphrase = savePassphrase
                                         )
-                                    }.onFailure { error ->
+                                    } catch (error: kotlinx.coroutines.CancellationException) {
+                                        throw error
+                                    } catch (error: Exception) {
                                         repository.appendEvent(
                                             "vault",
                                             ConnectionEventLevel.Error,
@@ -1562,7 +1569,7 @@ fun ChronoSSHApp(
                             },
                             onReplaceCredentialSecret = { credential, secret, passphrase, savePassphrase ->
                                 scope.launch {
-                                    runCatching {
+                                    try {
                                         repository.upsertCredentialDraft(
                                             existingId = credential.id,
                                             label = credential.label,
@@ -1571,7 +1578,9 @@ fun ChronoSSHApp(
                                             passphrase = passphrase,
                                             savePassphrase = savePassphrase
                                         )
-                                    }.onFailure { error ->
+                                    } catch (error: kotlinx.coroutines.CancellationException) {
+                                        throw error
+                                    } catch (error: Exception) {
                                         repository.appendEvent(
                                             credential.id,
                                             ConnectionEventLevel.Error,
@@ -1603,7 +1612,17 @@ fun ChronoSSHApp(
                                 repository.connectionEvents.values.flatten().sortedByDescending { it.atEpochMillis }.take(80)
                             },
                             crashLogs = repository.crashLogs,
-                            backupContent = remember(repository.servers.toList(), repository.credentials.toList(), repository.knownHosts.toList(), repository.snippets.toList(), repository.forwards.toList(), repository.sftpBookmarks.toList()) {
+                            backupContent = remember(
+                                appSettings,
+                                repository.servers.toList(),
+                                repository.credentials.toList(),
+                                repository.knownHosts.toList(),
+                                repository.snippets.toList(),
+                                repository.forwards.toList(),
+                                repository.terminalSessions.toList(),
+                                repository.sftpBookmarks.toList(),
+                                repository.transfers.toList()
+                            ) {
                                 repository.exportMetadataBackup()
                             },
                             biometricAvailable = remember(context) { biometricUnlockAvailable(context) },
@@ -1626,7 +1645,18 @@ fun ChronoSSHApp(
                             backgroundUsageAllowed = backgroundUsageAllowed,
                             onRequestBackgroundUsage = ::requestBackgroundUsage,
                             onInspectBackupImport = { repository.inspectBackupImport(it) },
-                            onImportBackupMetadata = { repository.importMetadataBackup(it) },
+                            onImportBackupMetadata = { text ->
+                                val report = repository.importMetadataBackup(text)
+                                if (report.valid) {
+                                    val reloaded = repository.loadSettings(recoverOnCrash = false)
+                                    val nextState = persistedSettingsStateAfterChange(appSettings, reloaded, appLocked)
+                                    appSettings = nextState.settings
+                                    appLocked = nextState.locked
+                                    themeMode = runCatching { DeckThemeMode.valueOf(nextState.settings.themeModeName) }.getOrDefault(DeckThemeMode.System)
+                                    themeFamilyId = nextState.settings.themeFamilyId
+                                }
+                                report
+                            },
                             onImportHostShareLink = { payload ->
                                 val imported = HostShareLinkCodec.decode(payload)
                                 if (imported == null) {
@@ -1979,19 +2009,7 @@ fun ChronoSSHApp(
                                     hostEditorError = null
                                     scope.launch {
                                         try {
-                                            val savedCredential = if (hostSaveShouldReuseSelectedCredential(credentialId, credentialSecret, credentialPassphrase)) {
-                                                null
-                                            } else {
-                                                repository.upsertCredentialDraft(
-                                                    existingId = credentialId,
-                                                    label = credentialLabel,
-                                                    type = credentialType,
-                                                    secret = credentialSecret,
-                                                    passphrase = credentialPassphrase,
-                                                    savePassphrase = savePassphrase
-                                                )
-                                            }
-                                            val profile = repository.profileFromDraft(
+                                            val candidateProfile = repository.profileFromDraft(
                                                 existing = editingServer,
                                                 name = name,
                                                 host = host,
@@ -2004,7 +2022,7 @@ fun ChronoSSHApp(
                                                 accent = accent,
                                                 favorite = favorite,
                                                 environment = environment,
-                                                credentialId = savedCredential?.id ?: credentialId,
+                                                credentialId = credentialId,
                                                 startupCommand = startupCommand,
                                                 startDirectory = startDirectory,
                                                 monitoringConfig = monitoringConfig,
@@ -2023,9 +2041,25 @@ fun ChronoSSHApp(
                                                 fileConfig = fileConfig,
                                                 prootConfig = prootConfig
                                             )
+                                            repository.validateServerProfile(candidateProfile)
+                                            val savedCredential = if (hostSaveShouldReuseSelectedCredential(credentialId, credentialSecret, credentialPassphrase)) {
+                                                null
+                                            } else {
+                                                repository.upsertCredentialDraft(
+                                                    existingId = credentialId,
+                                                    label = credentialLabel,
+                                                    type = credentialType,
+                                                    secret = credentialSecret,
+                                                    passphrase = credentialPassphrase,
+                                                    savePassphrase = savePassphrase
+                                                )
+                                            }
+                                            val profile = candidateProfile.copy(credentialId = savedCredential?.id ?: credentialId)
                                             repository.upsertServer(profile)
                                             creatingServer = false
                                             editingServerId = null
+                                        } catch (error: kotlinx.coroutines.CancellationException) {
+                                            throw error
                                         } catch (error: Exception) {
                                             hostEditorError = "Save failed: ${error.message ?: error::class.java.simpleName}"
                                         }
@@ -2120,7 +2154,12 @@ fun ChronoSSHApp(
 
     LaunchedEffect(Unit) {
         // Fold byte-for-byte identical password identities into a single entry on launch.
-        runCatching { repository.mergeDuplicatePasswordCredentials() }
+        try {
+            repository.mergeDuplicatePasswordCredentials()
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (_: Exception) {
+        }
     }
 
     hostInfoDialog?.let { (title, body) ->

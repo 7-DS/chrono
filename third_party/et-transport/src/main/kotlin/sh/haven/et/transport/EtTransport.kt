@@ -82,8 +82,6 @@ class EtTransport(
                     return@launch
                 }
                 socket = s
-                outputStream = s.getOutputStream()
-
                 val input = s.getInputStream()
                 val output = s.getOutputStream()
 
@@ -106,7 +104,7 @@ class EtTransport(
                     else -> throw Exception("Unknown ConnectResponse status: $status")
                 }
 
-                // Phase 2: Set up encryption
+                // Phase 2: Set up encryption locally until Phase 3 handshake completes
                 val keyBytes = passkey.toByteArray(Charsets.US_ASCII)
                 val w: EtCrypto
                 val r: EtCrypto
@@ -116,27 +114,40 @@ class EtTransport(
                 } finally {
                     keyBytes.fill(0)
                 }
-                writer = w
-                reader = r
 
-                // Phase 3: Send encrypted InitialPayload directly (already on IO thread, before read loop)
-                val initialPayload = EtProtocol.encodeInitialPayload(jumphost = false)
-                val encrypted = w.encrypt(initialPayload)
-                EtProtocol.writeDataPacket(output, true, EtProtocol.HEADER_INITIAL_PAYLOAD, encrypted)
+                try {
+                    // Phase 3: Send encrypted InitialPayload directly before publishing writer/reader to writeExecutor
+                    val initialPayload = EtProtocol.encodeInitialPayload(jumphost = false)
+                    val encrypted = w.encrypt(initialPayload)
+                    EtProtocol.writeDataPacket(output, true, EtProtocol.HEADER_INITIAL_PAYLOAD, encrypted)
 
-                val (respEncrypted, respHeader, respPayload) = EtProtocol.readDataPacket(input)
-                if (!respEncrypted) {
-                    throw Exception("ET server sent unencrypted InitialResponse")
-                }
-                if (respHeader != EtProtocol.HEADER_INITIAL_RESPONSE) {
-                    throw Exception("Unexpected ET header after InitialPayload: ${respHeader.toInt() and 0xFF}")
-                }
-                val decryptedResp = r.decrypt(respPayload)
-                val respError = EtProtocol.decodeInitialResponse(decryptedResp)
-                if (respError != null && respError.isNotEmpty()) {
-                    throw Exception("ET InitialResponse error: $respError")
+                    val (respEncrypted, respHeader, respPayload) = EtProtocol.readDataPacket(input)
+                    if (!respEncrypted) {
+                        throw Exception("ET server sent unencrypted InitialResponse")
+                    }
+                    if (respHeader != EtProtocol.HEADER_INITIAL_RESPONSE) {
+                        throw Exception("Unexpected ET header after InitialPayload: ${respHeader.toInt() and 0xFF}")
+                    }
+                    val decryptedResp = r.decrypt(respPayload)
+                    val respError = EtProtocol.decodeInitialResponse(decryptedResp)
+                    if (respError != null && respError.isNotEmpty()) {
+                        throw Exception("ET InitialResponse error: $respError")
+                    }
+                } catch (e: Throwable) {
+                    w.clear()
+                    r.clear()
+                    throw e
                 }
                 logger.d(TAG, "Handshake complete")
+
+                if (closed.get()) {
+                    w.clear()
+                    r.clear()
+                    return@launch
+                }
+                outputStream = output
+                writer = w
+                reader = r
 
                 // Clear handshake timeout for steady-state (keepalives handle liveness)
                 s.soTimeout = 0
@@ -147,7 +158,10 @@ class EtTransport(
                     if (!pktEncrypted) {
                         throw Exception("ET server sent unencrypted data packet (header=${header.toInt() and 0xFF})")
                     }
-                    val decrypted = r.decrypt(payload)
+                    val decrypted = synchronized(readerLock) {
+                        if (closed.get()) return@launch
+                        r.decrypt(payload)
+                    }
 
                     when (header) {
                         EtProtocol.HEADER_TERMINAL_BUFFER -> {
@@ -166,17 +180,17 @@ class EtTransport(
 
                 if (!closed.get()) {
                     logger.d(TAG, "EOF")
-                    onDisconnect?.invoke(true)
+                    notifyDisconnect(true)
                 }
             } catch (_: java.io.EOFException) {
                 if (!closed.get()) {
                     logger.d(TAG, "EOF")
-                    onDisconnect?.invoke(true)
+                    notifyDisconnect(true)
                 }
             } catch (e: Exception) {
                 if (!closed.get()) {
                     logger.e(TAG, "Transport error: ${e.message}", e)
-                    onDisconnect?.invoke(false)
+                    notifyDisconnect(false)
                 }
             } finally {
                 runCatching { sock?.close() }
@@ -184,6 +198,8 @@ class EtTransport(
             }
         }
     }
+
+    private val readerLock = Any()
 
     /**
      * Send keyboard input to the ET server.
@@ -203,7 +219,7 @@ class EtTransport(
                     val encrypted = w.encrypt(payload)
                     EtProtocol.writeDataPacket(out, true, EtProtocol.HEADER_TERMINAL_BUFFER, encrypted)
                 } catch (e: Exception) {
-                    if (!closed.get()) logger.e(TAG, "Send error", e)
+                    handleWriteFailure("Send error", e)
                 }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {}
@@ -225,7 +241,7 @@ class EtTransport(
                     val encrypted = w.encrypt(payload)
                     EtProtocol.writeDataPacket(out, true, EtProtocol.HEADER_TERMINAL_INFO, encrypted)
                 } catch (e: Exception) {
-                    if (!closed.get()) logger.e(TAG, "Resize error", e)
+                    handleWriteFailure("Resize error", e)
                 }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {}
@@ -242,10 +258,28 @@ class EtTransport(
                     val encrypted = w.encrypt(plaintext)
                     EtProtocol.writeDataPacket(out, true, header, encrypted)
                 } catch (e: Exception) {
-                    if (!closed.get()) logger.e(TAG, "Send error", e)
+                    handleWriteFailure("Send error", e)
                 }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {}
+    }
+
+    private val disconnectNotified = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun notifyDisconnect(clean: Boolean) {
+        if (disconnectNotified.compareAndSet(false, true)) {
+            onDisconnect?.invoke(clean)
+        }
+    }
+
+    private fun handleWriteFailure(label: String, e: Exception) {
+        if (closed.get()) return
+        logger.e(TAG, label, e)
+        notifyDisconnect(false)
+        Thread({ close() }, "et-close").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     override fun close() {
@@ -258,8 +292,10 @@ class EtTransport(
         writeExecutor.shutdownNow()
         try { writeExecutor.awaitTermination(500, TimeUnit.MILLISECONDS) } catch (_: Exception) {}
         writer?.clear()
-        reader?.clear()
+        synchronized(readerLock) {
+            reader?.clear()
+            reader = null
+        }
         writer = null
-        reader = null
     }
 }

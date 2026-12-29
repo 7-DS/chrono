@@ -130,7 +130,13 @@ class MoshConnection(
                 if (closed) return null
                 socket
             }
-            val received = activeSocket.receive(recvBuf, timeoutMs) ?: return null
+            val received = try {
+                activeSocket.receive(recvBuf, timeoutMs) ?: return null
+            } catch (e: Exception) {
+                val rebound = synchronized(socketLock) { !closed && socket !== activeSocket }
+                if (rebound) continue
+                throw e
+            }
 
             val packet = recvBuf.copyOf(received.length)
 
@@ -220,11 +226,18 @@ class MoshConnection(
      * Recreate the UDP socket to recover from network changes (IP roaming).
      */
     fun rebindSocket() {
+        val oldSocket: UdpSocketAdapter?
         synchronized(socketLock) {
             if (closed) return
-            try { socket.close() } catch (_: Exception) {}
-            socket = socketProvider.create()
+            val next = try {
+                socketProvider.create()
+            } catch (_: Exception) {
+                return
+            }
+            oldSocket = socket
+            socket = next
         }
+        try { oldSocket?.close() } catch (_: Exception) {}
     }
 
     override fun close() {

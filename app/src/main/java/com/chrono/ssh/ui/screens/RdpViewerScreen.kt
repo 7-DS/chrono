@@ -161,7 +161,7 @@ fun RdpViewerScreen(
         val forwardToStop = activeForwardId
         activeForwardId = null
         if (toClose != null || forwardToStop != null) {
-            scope.launch(Dispatchers.IO) {
+            RdpViewerCleanupScope.launch {
                 runCatching { toClose?.close() }
                 if (forwardToStop != null) {
                     runCatching { sshTransport.stopForward(forwardToStop) }
@@ -190,6 +190,7 @@ fun RdpViewerScreen(
                 val (targetHost, targetPort, socksProxy) = withContext(Dispatchers.IO) {
                     if (server.rdpConfig.tunnelOverSsh) {
                         val forwardId = "viewer-${server.id}-${UUID.randomUUID()}"
+                        createdForwardId = forwardId
                         val forwardStatus = sshTransport.startDynamicSocksForward(
                             profile = server.copy(port = server.rdpConfig.sshBootstrapPort),
                             credential = passwordCredential,
@@ -206,7 +207,6 @@ fun RdpViewerScreen(
                                 label = "RDP SOCKS ${server.name}"
                             )
                         )
-                        createdForwardId = forwardId
                         val socksPort = forwardStatus.boundAddress.substringAfterLast(":").toIntOrNull()
                             ?.takeIf { it in 1..65535 }
                             ?: error("SOCKS tunnel did not return a valid local port.")
@@ -300,7 +300,7 @@ fun RdpViewerScreen(
                 activeForwardId = null
                 isConnecting = false
                 status = message
-                withContext(Dispatchers.IO) {
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
                     runCatching { toClose?.close() }
                     if (forwardToStop != null) runCatching { sshTransport.stopForward(forwardToStop) }
                 }
@@ -377,7 +377,15 @@ fun RdpViewerScreen(
                         downScreenPoint = null
                         return@pointerInteropFilter true
                     }
-                    val remote = remotePoint(event.x, event.y) ?: return@pointerInteropFilter false
+                    val remote = remotePoint(event.x, event.y)
+                    if (remote == null) {
+                        if (event.actionMasked == MotionEvent.ACTION_UP) {
+                            if (dragActive) enqueueInput { activeRdp.sendMouseButton(MouseButton.LEFT, false) }
+                            dragActive = false
+                            downScreenPoint = null
+                        }
+                        return@pointerInteropFilter false
+                    }
                     when (event.actionMasked) {
                         MotionEvent.ACTION_DOWN -> {
                             downScreenPoint = event.x to event.y
@@ -532,3 +540,7 @@ internal fun drainViewerDiagnostics(buffer: ConcurrentLinkedQueue<String>): Stri
     }
     return lines.joinToString("\n").takeIf { it.isNotBlank() }
 }
+
+private val RdpViewerCleanupScope = kotlinx.coroutines.CoroutineScope(
+    kotlinx.coroutines.SupervisorJob() + Dispatchers.IO
+)

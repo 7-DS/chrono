@@ -17,11 +17,12 @@ class TerminalSessionForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val nonTerminalConnectionCount = intent
+            ?.takeIf { it.hasExtra(ExtraNonTerminalConnectionCount) }
+            ?.getIntExtra(ExtraNonTerminalConnectionCount, 0)
         val connectionCount = startCommandConnectionCount(
             intentConnectionCount = intent?.takeIf { it.hasExtra(ExtraConnectionCount) }?.getIntExtra(ExtraConnectionCount, 0),
-            intentNonTerminalConnectionCount = intent
-                ?.takeIf { it.hasExtra(ExtraNonTerminalConnectionCount) }
-                ?.getIntExtra(ExtraNonTerminalConnectionCount, 0),
+            intentNonTerminalConnectionCount = nonTerminalConnectionCount,
             registeredTerminalSessionCount = TerminalSessionRegistry.activeCount()
         )
         ensureChannel()
@@ -36,6 +37,8 @@ class TerminalSessionForegroundService : Service() {
                 startForeground(NotificationId, notification(connectionCount.coerceAtLeast(1)))
             }
         }.isSuccess
+        lastStartId = startId
+        lastNonTerminalConnectionCount = nonTerminalConnectionCount?.coerceAtLeast(0) ?: 0
         if (!started || connectionCount <= 0) {
             stopSelf(startId)
             return START_NOT_STICKY
@@ -44,7 +47,7 @@ class TerminalSessionForegroundService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val connectionCount = TerminalSessionRegistry.activeCount()
+        val connectionCount = maxOf(TerminalSessionRegistry.activeCount(), lastNonTerminalConnectionCount)
         if (connectionCount > 0) {
             ensureChannel()
             val started = runCatching {
@@ -58,9 +61,9 @@ class TerminalSessionForegroundService : Service() {
                     startForeground(NotificationId, notification(connectionCount))
                 }
             }.isSuccess
-            if (!started) stopSelf()
+            if (!started) stopSelfResult(lastStartId)
         } else {
-            stopSelf()
+            stopSelfResult(lastStartId)
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -100,6 +103,8 @@ class TerminalSessionForegroundService : Service() {
         private const val NotificationRequestCode = 41
         private const val ExtraConnectionCount = "connection_count"
         private const val ExtraNonTerminalConnectionCount = "non_terminal_connection_count"
+        @Volatile private var lastStartId: Int = 0
+        @Volatile private var lastNonTerminalConnectionCount: Int = 0
 
         fun setRunning(
             context: Context,
@@ -114,6 +119,7 @@ class TerminalSessionForegroundService : Service() {
                 if (running) {
                     ContextCompat.startForegroundService(context, intent)
                 } else {
+                    lastNonTerminalConnectionCount = 0
                     context.stopService(intent)
                 }
             }

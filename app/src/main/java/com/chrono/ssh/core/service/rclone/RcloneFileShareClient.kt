@@ -18,6 +18,7 @@ import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.time.Instant
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -102,14 +103,15 @@ internal class RcloneFileShareClient private constructor(
 
     override suspend fun download(remotePath: String, localDisplayName: String, onProgress: (Float) -> Unit): TransferHandle =
         withContext(Dispatchers.IO) {
-            val targetFile = File(downloadDir, safeName(localDisplayName.ifBlank { remotePath }))
+            val baseName = safeName(localDisplayName.ifBlank { remotePath })
+            val targetFile = File(downloadDir, "${System.currentTimeMillis()}-${java.util.UUID.randomUUID()}-$baseName")
             try {
-                targetFile.outputStream().use { output -> downloadTo(remotePath, targetFile.name, output, onProgress) }
+                targetFile.outputStream().use { output -> downloadTo(remotePath, baseName, output, onProgress) }
             } catch (error: Throwable) {
                 runCatching { targetFile.delete() }
                 throw error
             }
-            TransferHandle("rclone-download-${remotePath.hashCode()}-${System.currentTimeMillis()}", targetFile.name, 1f, TransferState.Complete, targetFile.absolutePath)
+            TransferHandle("rclone-download-${remotePath.hashCode()}-${System.currentTimeMillis()}", baseName, 1f, TransferState.Complete, targetFile.absolutePath)
         }
 
     override suspend fun downloadTo(remotePath: String, localDisplayName: String, output: OutputStream, onProgress: (Float) -> Unit): TransferHandle =
@@ -119,7 +121,15 @@ internal class RcloneFileShareClient private constructor(
             val fileName = safeName(localDisplayName.ifBlank { path.substringAfterLast('/') })
             try {
                 client.copyFileWithProgress(remote, path, tempDir.absolutePath, fileName, onProgress)
-                File(tempDir, fileName).inputStream().use { it.copyTo(output) }
+                File(tempDir, fileName).inputStream().use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        output.write(buffer, 0, read)
+                    }
+                }
             } finally {
                 tempDir.deleteRecursively()
             }
@@ -140,7 +150,15 @@ internal class RcloneFileShareClient private constructor(
             val tempDir = File(downloadDir, "upload-${java.util.UUID.randomUUID()}").apply { mkdirs() }
             val fileName = safeName(localDisplayName)
             try {
-                File(tempDir, fileName).outputStream().use { input.copyTo(it) }
+                File(tempDir, fileName).outputStream().use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        output.write(buffer, 0, read)
+                    }
+                }
                 client.copyFileWithProgress(tempDir.absolutePath, fileName, remote, path, onProgress)
             } finally {
                 tempDir.deleteRecursively()

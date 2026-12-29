@@ -162,7 +162,7 @@ fun VncViewerScreen(
         val forwardToStop = activeForwardId
         activeForwardId = null
         if (toClose != null || forwardToStop != null) {
-            scope.launch(Dispatchers.IO) {
+            VncViewerCleanupScope.launch {
                 runCatching { toClose?.close() }
                 if (forwardToStop != null) {
                     runCatching { sshTransport.stopForward(forwardToStop) }
@@ -245,6 +245,7 @@ fun VncViewerScreen(
                 val (targetHost, targetPort) = withContext(Dispatchers.IO) {
                     if (server.vncConfig.tunnelOverSsh) {
                         val forwardId = "viewer-${server.id}-${UUID.randomUUID()}"
+                        createdForwardId = forwardId
                         val forwardStatus = sshTransport.startLocalForward(
                             profile = server.copy(port = server.vncConfig.sshBootstrapPort),
                             credential = passwordCredential,
@@ -261,7 +262,6 @@ fun VncViewerScreen(
                                 label = "VNC ${server.name}"
                             )
                         )
-                        createdForwardId = forwardId
                         val localPort = forwardStatus.boundAddress.substringAfterLast(":").toIntOrNull()
                             ?.takeIf { it in 1..65535 }
                             ?: error("Tunnel did not return a valid local port.")
@@ -298,7 +298,7 @@ fun VncViewerScreen(
                 isConnected = false
                 isConnecting = false
                 status = message
-                withContext(Dispatchers.IO) {
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
                     runCatching { toClose?.close() }
                     if (forwardToStop != null) runCatching { sshTransport.stopForward(forwardToStop) }
                 }
@@ -369,7 +369,15 @@ fun VncViewerScreen(
                         downScreenPoint = null
                         return@pointerInteropFilter true
                     }
-                    val remote = remotePoint(event.x, event.y) ?: return@pointerInteropFilter false
+                    val remote = remotePoint(event.x, event.y)
+                    if (remote == null) {
+                        if (event.actionMasked == MotionEvent.ACTION_UP) {
+                            if (dragActive) enqueueInput { activeClient.updateMouseButton(1, false) }
+                            dragActive = false
+                            downScreenPoint = null
+                        }
+                        return@pointerInteropFilter false
+                    }
                     when (event.actionMasked) {
                         MotionEvent.ACTION_DOWN -> {
                             downScreenPoint = event.x to event.y
@@ -511,3 +519,7 @@ fun VncViewerScreen(
 internal fun vncBandwidthHint(depth: ColorDepth): String {
     return "Slow VNC link detected. Try ${depth.depth}-bit colour."
 }
+
+private val VncViewerCleanupScope = kotlinx.coroutines.CoroutineScope(
+    kotlinx.coroutines.SupervisorJob() + Dispatchers.IO
+)

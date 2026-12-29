@@ -56,8 +56,8 @@ class RdpSession(
     private val socksProxy: SocksProxyConfig? = null,
 ) : Closeable {
 
-    @Volatile
-    private var closed = false
+    private val closedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val closed: Boolean get() = closedFlag.get()
     @Volatile
     private var client: RdpClient? = null
     private var currentBitmap: Bitmap? = null
@@ -130,7 +130,18 @@ class RdpSession(
             )
 
             val c = RdpClient(config)
-            client = c
+            val registered = synchronized(this) {
+                if (closedFlag.get()) {
+                    false
+                } else {
+                    client = c
+                    true
+                }
+            }
+            if (!registered) {
+                runCatching { c.close() }
+                return
+            }
 
             c.setFrameCallback(object : FrameCallback {
                 override fun onFrameUpdate(x: UShort, y: UShort, w: UShort, h: UShort) {
@@ -138,8 +149,10 @@ class RdpSession(
                     try {
                         refreshBitmap()
                     } catch (e: Exception) {
-                        log("E", "Frame update failed (${x},${y} ${w}x${h}): ${e.message}")
-                        onError?.invoke(e)
+                        if (!closed) {
+                            log("E", "Frame update failed (${x},${y} ${w}x${h}): ${e.message}")
+                            onError?.invoke(e)
+                        }
                     }
                 }
 
@@ -152,8 +165,10 @@ class RdpSession(
                         }
                         refreshBitmap()
                     } catch (e: Exception) {
-                        log("E", "Resize failed (${width}x${height}): ${e.message}")
-                        onError?.invoke(e)
+                        if (!closed) {
+                            log("E", "Resize failed (${width}x${height}): ${e.message}")
+                            onError?.invoke(e)
+                        }
                     }
                 }
             })
@@ -245,15 +260,19 @@ class RdpSession(
         val frame = try {
             c.getFramebuffer() ?: return
         } catch (e: Exception) {
-            log("E", "getFramebuffer() failed: ${e.message}")
-            onError?.invoke(e)
+            if (!closed) {
+                log("E", "getFramebuffer() failed: ${e.message}")
+                onError?.invoke(e)
+            }
             return
         }
         val bitmap = try {
             frameToBitmap(frame)
         } catch (e: Exception) {
-            log("E", "frameToBitmap() failed (${frame.width}x${frame.height}, ${frame.pixels.size} bytes): ${e.message}")
-            onError?.invoke(e)
+            if (!closed) {
+                log("E", "frameToBitmap() failed (${frame.width}x${frame.height}, ${frame.pixels.size} bytes): ${e.message}")
+                onError?.invoke(e)
+            }
             return
         }
         val emit = synchronized(this) {
@@ -363,11 +382,13 @@ class RdpSession(
     }
 
     override fun close() {
-        if (closed) return
-        closed = true
+        if (!closedFlag.compareAndSet(false, true)) return
         log("D", "Closing RDP session $sessionId")
-        val c = client
-        client = null
+        val c = synchronized(this) {
+            val current = client
+            client = null
+            current
+        }
         try {
             c?.disconnect()
         } catch (e: Exception) {

@@ -41,6 +41,7 @@ class VncClient(private val config: VncConfig) : Closeable {
     private var clientEventLoop: Thread? = null
 
     private val stopping = AtomicBoolean(false)
+    private val errorReported = AtomicBoolean(false)
     private val targetFps = VncRuntimeConfigPolicy.normalizeFps(config.targetFps)
 
     @Volatile
@@ -106,14 +107,20 @@ class VncClient(private val config: VncConfig) : Closeable {
             sess.bandwidthCounter = counter
 
             val fb = Framebuffer(sess)
-            if (stopping.get() || !running) {
+            val started = synchronized(this) {
+                if (stopping.get() || !running) {
+                    false
+                } else {
+                    framebuffer = fb
+                    startServerEventLoop(sess, fb)
+                    startClientEventLoop(sess)
+                    true
+                }
+            }
+            if (!started) {
                 fb.close()
                 throw IOException("VNC client stopped during setup")
             }
-            framebuffer = fb
-
-            startServerEventLoop(sess, fb)
-            startClientEventLoop(sess)
         } catch (e: Exception) {
             Log.e(TAG, "Connection failed during setup", e)
             running = false
@@ -222,16 +229,22 @@ class VncClient(private val config: VncConfig) : Closeable {
     }
 
     fun stop() {
-        if (!stopping.compareAndSet(false, true)) return
-        running = false
-        val currentSession = session
-        session = null
-        val currentFb = framebuffer
-        framebuffer = null
-        val serverThread = serverEventLoop
-        serverEventLoop = null
-        val clientThread = clientEventLoop
-        clientEventLoop = null
+        val currentSession: VncSession?
+        val currentFb: Framebuffer?
+        val serverThread: Thread?
+        val clientThread: Thread?
+        synchronized(this) {
+            if (!stopping.compareAndSet(false, true)) return
+            running = false
+            currentSession = session
+            session = null
+            currentFb = framebuffer
+            framebuffer = null
+            serverThread = serverEventLoop
+            serverEventLoop = null
+            clientThread = clientEventLoop
+            clientEventLoop = null
+        }
 
         // Close the socket FIRST so serverEventLoop unblocks immediately instead of waiting for join timeout.
         currentSession?.kill()
@@ -365,7 +378,9 @@ class VncClient(private val config: VncConfig) : Closeable {
     private fun handleError(e: Exception) {
         if (stopping.get()) return
         Log.e(TAG, "VNC error", e)
-        config.onError?.invoke(e)
+        if (errorReported.compareAndSet(false, true)) {
+            config.onError?.invoke(e)
+        }
         stop()
     }
 }

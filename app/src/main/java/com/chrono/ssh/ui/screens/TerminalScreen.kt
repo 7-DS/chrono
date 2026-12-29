@@ -633,7 +633,14 @@ fun TerminalScreen(
     suspend fun scanTmuxSessionsAfterConnect(session: SshSession) {
         if (selectedServer.startupCommand.isNotBlank()) return
         workspace.tmuxScanInProgress = true
-        val sessions = runCatching { TmuxSessionScanner(session).listSessions() }.getOrDefault(emptyList())
+        val sessions = try {
+            TmuxSessionScanner(session).listSessions()
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            if (workspace.session === session) workspace.tmuxScanInProgress = false
+            throw error
+        } catch (_: Exception) {
+            emptyList()
+        }
         if (workspace.session !== session) return
         workspace.tmuxScanInProgress = false
         workspace.tmuxSessions = sessions
@@ -649,7 +656,14 @@ fun TerminalScreen(
         val session = workspace.session ?: return
         scope.launch {
             workspace.tmuxScanInProgress = true
-            val sessions = runCatching { TmuxSessionScanner(session).listSessions() }.getOrDefault(emptyList())
+            val sessions = try {
+                TmuxSessionScanner(session).listSessions()
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                if (workspace.session === session) workspace.tmuxScanInProgress = false
+                throw error
+            } catch (_: Exception) {
+                emptyList()
+            }
             if (workspace.session !== session) return@launch
             workspace.tmuxSessions = sessions
             workspace.tmuxSelectedSession = null
@@ -668,7 +682,16 @@ fun TerminalScreen(
         workspace.tmuxWindows = emptyList()
         workspace.tmuxWindowLoading = true
         scope.launch {
-            val windows = runCatching { TmuxSessionScanner(session).listWindows(sessionInfo.name) }.getOrDefault(emptyList())
+            val windows = try {
+                TmuxSessionScanner(session).listWindows(sessionInfo.name)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                if (workspace.session === session && workspace.tmuxSelectedSession?.name == sessionInfo.name) {
+                    workspace.tmuxWindowLoading = false
+                }
+                throw error
+            } catch (_: Exception) {
+                emptyList()
+            }
             if (workspace.session !== session || workspace.tmuxSelectedSession?.name != sessionInfo.name) return@launch
             workspace.tmuxWindows = windows
             workspace.tmuxWindowLoading = false
@@ -679,15 +702,22 @@ fun TerminalScreen(
         val session = workspace.session ?: return
         val plan = buildChosenTmuxLaunchPlan(choice)
         scope.launch {
-            session.writeTerminal("${plan.command}\n")
-            workspace.tmuxPickerOpen = false
-            workspace.tmuxSelectedSession = null
-            workspace.tmuxWindows = emptyList()
-            workspace.tmuxWindowLoading = false
-            workspace.tmuxRestorableSessionName = plan.sessionName
-            workspace.tmuxRestorableWindowIndex = plan.windowIndex
-            workspace.lastAction = "Tmux ${plan.sessionName ?: "session"} launched"
-            saveSessionRecord(session, selectedServer, workspace, onTerminalSessionChanged)
+            try {
+                session.writeTerminal("${plan.command}\n")
+                workspace.tmuxPickerOpen = false
+                workspace.tmuxSelectedSession = null
+                workspace.tmuxWindows = emptyList()
+                workspace.tmuxWindowLoading = false
+                workspace.tmuxRestorableSessionName = plan.sessionName
+                workspace.tmuxRestorableWindowIndex = plan.windowIndex
+                workspace.lastAction = "Tmux ${plan.sessionName ?: "session"} launched"
+                saveSessionRecord(session, selectedServer, workspace, onTerminalSessionChanged)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                workspace.tmuxPickerOpen = false
+                workspace.lastAction = "Tmux launch failed: ${error.message ?: error::class.java.simpleName}"
+            }
         }
     }
 
@@ -841,7 +871,7 @@ fun TerminalScreen(
                 workspace.engine.attach(nextSession)
                 TerminalSessionRegistry.attach(workspaceKey, nextSession)
                 nextSession.setTerminalCloseHandler {
-                    scope.launch {
+                    TerminalLifecycleScope.launch {
                         if (workspace.session === nextSession) {
                             resetTerminalTransientState()
                             workspace.detachEngineIfInitialized()
@@ -918,7 +948,15 @@ fun TerminalScreen(
                 )
                 if (!localShell && !moshShell) scanTmuxSessionsAfterConnect(nextSession)
             } catch (error: Exception) {
-                if (error is CancellationException) throw error
+                if (error is CancellationException) {
+                    if (workspace.isCurrentConnectGeneration(connectGeneration) && workspace.session == null &&
+                        (workspace.status == "Connecting" || workspace.status == "Reconnecting")
+                    ) {
+                        workspace.status = "Closed"
+                        workspace.lastAction = "Connect interrupted"
+                    }
+                    throw error
+                }
                 if (!workspace.isCurrentConnectGeneration(connectGeneration)) return@launch
                 if (error.requiresPrivateKeyPassphrase()) {
                     workspace.status = "Passphrase required"
@@ -1010,10 +1048,12 @@ fun TerminalScreen(
         }
         workspace.invalidateConnectGeneration()
         workspace.status = "Disconnecting"
-        scope.launch {
+        TerminalLifecycleScope.launch {
             resetTerminalTransientState()
             current.setTerminalCloseHandler {}
-            current.close()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                runCatching { current.close() }
+            }
             TerminalSessionRegistry.detach(workspaceKey, current)
             if (workspace.session !== current) {
                 onClosed?.invoke()
@@ -2739,17 +2779,18 @@ private fun TerminalActionKey(
         (label == "AltGr" && ctrlLatched && altLatched) ||
         (label == "Shift" && shiftLatched)
     val sequence = sequenceForTerminalLabel(label, terminalProfile)
+    val currentOnSend by androidx.compose.runtime.rememberUpdatedState(onSend)
     val clickModifier = if (terminalAccessoryKeyRepeats(label)) {
         Modifier.pointerInput(label, sequence, ctrlLatched, altLatched, shiftLatched) {
             awaitEachGesture {
                 awaitFirstDown().consume()
-                onSend(label, sequence)
+                currentOnSend(label, sequence)
                 val releasedDuringDelay = withTimeoutOrNull(TERMINAL_ACCESSORY_INITIAL_REPEAT_DELAY_MS) {
                     waitForUpOrCancellation()
                 }
                 if (releasedDuringDelay != null) return@awaitEachGesture
                 while (currentEvent.changes.any { it.pressed }) {
-                    onSend(label, sequence)
+                    currentOnSend(label, sequence)
                     val released = withTimeoutOrNull(TERMINAL_ACCESSORY_REPEAT_INTERVAL_MS) {
                         waitForUpOrCancellation()
                     }
@@ -2758,7 +2799,7 @@ private fun TerminalActionKey(
             }
         }
     } else {
-        Modifier.clickable { onSend(label, sequence) }
+        Modifier.clickable { currentOnSend(label, sequence) }
     }
     Box(
         modifier = modifier
@@ -3110,3 +3151,7 @@ internal fun terminalSearchStatus(
 }
 
 private fun snippetVariableRegex() = Regex("""\{\{\s*([A-Za-z][A-Za-z0-9_]*)\s*\}\}""")
+
+private val TerminalLifecycleScope = kotlinx.coroutines.CoroutineScope(
+    kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate
+)

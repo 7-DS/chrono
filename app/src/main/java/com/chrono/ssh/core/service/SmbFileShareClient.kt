@@ -344,6 +344,11 @@ internal class SmbFileShareClient private constructor(
                 val share = session.connectShare(target.share) as? DiskShare
                     ?: throw SshFailure.Unsupported("SMB share '${target.share}' is not a disk share.")
                 SmbFileShareClient(target, password, client, conn, session, share, downloadDir.apply { mkdirs() })
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                password.fill('\u0000')
+                runCatching { connection?.close() }
+                runCatching { client.close() }
+                throw error
             } catch (error: Exception) {
                 password.fill('\u0000')
                 runCatching { connection?.close() }

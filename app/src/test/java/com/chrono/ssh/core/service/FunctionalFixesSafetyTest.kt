@@ -454,4 +454,80 @@ class FunctionalFixesSafetyTest {
         assertEquals("/data/user/0/com.chrono.ssh/files/heading-fonts/home.ttf", imported.homeHeadingFontPath)
         assertEquals(false, imported.serverCardLatencyVisible)
     }
+
+    @Test
+    fun backupImportPrunesMultiHopProxyJumpCycles() {
+        fun server(id: String, jumpTo: String?) = com.chrono.ssh.core.model.ServerProfile(
+            id = id,
+            name = id,
+            host = "$id.example.com",
+            port = 22,
+            username = "root",
+            group = "",
+            tags = emptyList(),
+            osName = "Linux",
+            osVersion = "",
+            accent = com.chrono.ssh.core.model.ServerAccent("Blue", 0xFF2563EB),
+            credentialId = null,
+            terminalProfileId = "term-default",
+            monitoringConfig = com.chrono.ssh.core.model.MonitoringConfig(
+                enabled = true,
+                pollIntervalSeconds = 15,
+                useOptionalAgent = false
+            ),
+            proxyJumpHostId = jumpTo
+        )
+        val result = com.chrono.ssh.core.data.BackupImportReferencePolicy.prune(
+            servers = listOf(
+                server("a", "b"),
+                server("b", "c"),
+                server("c", "a"),
+                server("d", "b")
+            ),
+            credentials = emptyList(),
+            forwards = emptyList(),
+            terminalSessions = emptyList(),
+            sftpBookmarks = emptyList(),
+            transfers = emptyList()
+        )
+        val byId = result.servers.associateBy { it.id }
+        for (s in result.servers) {
+            val jump = s.proxyJumpHostId?.let { byId[it] } ?: continue
+            assertFalse(com.chrono.ssh.core.service.ProxyJumpPolicy.createsCycle(s, jump, result.servers))
+        }
+        assertEquals("b", byId["d"]?.proxyJumpHostId)
+        assertTrue(result.servers.any { it.id in setOf("a", "b", "c") && it.proxyJumpHostId == null })
+    }
+
+    @Test
+    fun extractTarSkipsRootDotSlashAndKeepsOwnerWritable() {
+        val tempRoot = java.nio.file.Files.createTempDirectory("chrono-tar-root-test").toFile()
+        try {
+            val baos = java.io.ByteArrayOutputStream()
+            fun writeHeader(name: String, type: Char, size: Int, mode: String = "0000644") {
+                val header = ByteArray(512)
+                val nameBytes = name.toByteArray(Charsets.US_ASCII)
+                System.arraycopy(nameBytes, 0, header, 0, nameBytes.size)
+                System.arraycopy(mode.toByteArray(Charsets.US_ASCII), 0, header, 100, mode.length)
+                val sizeStr = String.format(java.util.Locale.US, "%011o", size)
+                System.arraycopy(sizeStr.toByteArray(Charsets.US_ASCII), 0, header, 124, sizeStr.length)
+                header[156] = type.code.toByte()
+                System.arraycopy("ustar".toByteArray(Charsets.US_ASCII), 0, header, 257, 5)
+                baos.write(header)
+            }
+            writeHeader("./", '5', 0, "0000755")
+            val content = "ok".toByteArray(Charsets.US_ASCII)
+            writeHeader("./readonly.txt", '0', content.size, "0000444")
+            baos.write(content)
+            baos.write(ByteArray((512 - (content.size % 512)) % 512))
+            baos.write(ByteArray(1024))
+
+            LocalProotRuntime.extractTar(java.io.ByteArrayInputStream(baos.toByteArray()), tempRoot)
+            val extracted = java.io.File(tempRoot, "readonly.txt")
+            assertEquals("ok", extracted.readText())
+            assertTrue(extracted.canWrite())
+        } finally {
+            LocalProotRuntime.deleteTreeSafely(tempRoot)
+        }
+    }
 }

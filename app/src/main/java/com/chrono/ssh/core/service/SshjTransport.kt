@@ -405,7 +405,7 @@ class SshjTransport(
                 remoteForward = null,
                 worker = worker
             )
-            forwards[rule.id] = runningForward
+            forwards.put(rule.id, runningForward)?.close()
             worker.start()
             ForwardRuntimePolicy.running(
                 rule,
@@ -471,7 +471,7 @@ class SshjTransport(
                 remoteForward = bound,
                 worker = worker
             )
-            forwards[rule.id] = runningForward
+            forwards.put(rule.id, runningForward)?.close()
             worker.start()
             ForwardRuntimePolicy.running(
                 rule,
@@ -549,7 +549,7 @@ class SshjTransport(
                 remoteForward = null,
                 worker = worker
             )
-            forwards[rule.id] = runningForward
+            forwards.put(rule.id, runningForward)?.close()
             worker.start()
             ForwardRuntimePolicy.running(
                 rule,
@@ -584,6 +584,7 @@ class SshjTransport(
                     }
                 }
                 .getOrNull() ?: return
+            runCatching { client.soTimeout = 0 }
             val direct = runCatching {
                 val channel = active.client.newDirectConnection(request.host, request.port)
                 try {
@@ -599,8 +600,17 @@ class SshjTransport(
             direct.use { channel ->
                 Socks5Protocol.writeSuccess(output)
                 val upstream = Thread({
-                    runCatching { input.copyTo(channel.outputStream) }
-                    runCatching { channel.outputStream.close() }
+                    var upstreamFailed = false
+                    try {
+                        input.copyTo(channel.outputStream)
+                    } catch (_: Exception) {
+                        upstreamFailed = true
+                    } finally {
+                        runCatching { channel.outputStream.close() }
+                        if (upstreamFailed) {
+                            runCatching { channel.close() }
+                        }
+                    }
                 }, "chrono-socks-upstream").apply {
                     isDaemon = true
                     start()
@@ -608,6 +618,7 @@ class SshjTransport(
                 try {
                     runCatching { channel.inputStream.copyTo(output) }
                 } finally {
+                    runCatching { channel.close() }
                     runCatching { upstream.interrupt() }
                 }
             }
@@ -699,8 +710,13 @@ class SshjTransport(
         val jump = proxyJumpLookup(profile)
         if (jump == null) {
             val client = newClient(profile, hostKeyDecision)
-            client.connect(profile.host, profile.port)
-            return ConnectedClient(client)
+            try {
+                client.connect(profile.host, profile.port)
+                return ConnectedClient(client)
+            } catch (error: Throwable) {
+                runCatching { client.close() }
+                throw error
+            }
         }
         if (knownHostLookup(jump.profile)?.trusted != true) {
             throw SshFailure.HostKeyRejected("Approve the jump host key for ${jump.profile.name} before using it.")
@@ -1148,7 +1164,7 @@ class SshjTransport(
             output: OutputStream,
             onProgress: (Float) -> Unit
         ): TransferHandle = withContext(Dispatchers.IO) {
-            runCatching {
+            try {
                 requireConnected()
                 val source = normalizeRemotePath(remotePath)
                 val totalBytes = runCatching { sftp.size(source) }.getOrDefault(0L)
@@ -1166,7 +1182,9 @@ class SshjTransport(
                     output.flush()
                 }
                 onProgress(1f)
-            }.getOrElse { error ->
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Throwable) {
                 throw IllegalStateException(SftpErrorMapper.message("download", remotePath, error), error)
             }
             TransferHandle("download-${remotePath.hashCode()}-${System.currentTimeMillis()}", localDisplayName, 1f, TransferState.Complete)
@@ -1179,13 +1197,15 @@ class SshjTransport(
         ): TransferHandle = withContext(Dispatchers.IO) {
             val localFile = File(localDisplayName)
             require(localFile.exists()) { "Selected local file is no longer available." }
-            runCatching {
+            try {
                 requireConnected()
                 val destination = normalizeRemotePath(remotePath)
                 val totalBytes = localFile.length()
                 uploadWithFallback(destination, totalBytes, { localFile.inputStream() }, onProgress)
                 onProgress(1f)
-            }.getOrElse { error ->
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Throwable) {
                 throw IllegalStateException(SftpErrorMapper.message("upload to", remotePath, error), error)
             }
             TransferHandle("upload-${remotePath.hashCode()}-${System.currentTimeMillis()}", localFile.name, 1f, TransferState.Complete)
@@ -1202,7 +1222,7 @@ class SshjTransport(
                 .replace(Regex("[\\\\/:*?\"<>|]"), "_")
             val spoolFile = File(downloadDir, "upload-spool-${UUID.randomUUID()}-$safeName")
             try {
-                runCatching {
+                try {
                     requireConnected()
                     input.use { source ->
                         spoolFile.outputStream().use { target ->
@@ -1227,7 +1247,9 @@ class SshjTransport(
                         onProgress = { progress -> onProgress((0.05f + progress * 0.95f).coerceIn(0.05f, 1f)) }
                     )
                     onProgress(1f)
-                }.getOrElse { error ->
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    throw error
+                } catch (error: Throwable) {
                     throw IllegalStateException(SftpErrorMapper.message("upload to", remotePath, error), error)
                 }
             } finally {
@@ -1335,21 +1357,39 @@ class SshjTransport(
                         onProgress(transferProgress(offset, totalBytes))
                     }
                 }
-                runCatching { sftp.rename(tempPath, destination) }.getOrElse { renameError ->
-                    val backupPath = normalizeRemotePath(
-                        SftpAtomicUploadPolicy.tempPathFor(destination, "bak-${UUID.randomUUID()}")
-                    )
-                    val backedUp = runCatching { sftp.rename(destination, backupPath) }.isSuccess
-                    if (!backedUp) throw renameError
-                    val retry = runCatching { sftp.rename(tempPath, destination) }
-                    if (retry.isFailure) {
-                        runCatching { sftp.rename(backupPath, destination) }
-                        throw retry.exceptionOrNull() ?: renameError
+                var backupPath: String? = null
+                var backupCreated = false
+                var promoted = false
+                try {
+                    runCatching { sftp.rename(tempPath, destination) }.onSuccess {
+                        promoted = true
+                    }.getOrElse { renameError ->
+                        val nextBackupPath = normalizeRemotePath(
+                            SftpAtomicUploadPolicy.tempPathFor(destination, "bak-${UUID.randomUUID()}")
+                        )
+                        val backedUp = runCatching { sftp.rename(destination, nextBackupPath) }.isSuccess
+                        if (!backedUp) throw renameError
+                        backupPath = nextBackupPath
+                        backupCreated = true
+                        val retry = runCatching { sftp.rename(tempPath, destination) }
+                        if (retry.isFailure) {
+                            throw retry.exceptionOrNull() ?: renameError
+                        }
+                        promoted = true
+                        runCatching { sftp.rm(nextBackupPath) }
                     }
-                    runCatching { sftp.rm(backupPath) }
+                } catch (error: Throwable) {
+                    if (backupCreated && !promoted && backupPath != null) {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                            runCatching { sftp.rename(backupPath, destination) }
+                        }
+                    }
+                    throw error
                 }
             } catch (error: Throwable) {
-                runCatching { sftp.rm(tempPath) }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    runCatching { sftp.rm(tempPath) }
+                }
                 throw error
             }
         }
@@ -1413,6 +1453,8 @@ class SshjTransport(
                 }
                 onProgress(1f)
                 TransferHandle("scp-download-${source.hashCode()}-${System.currentTimeMillis()}", safeName, 1f, TransferState.Complete)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
             } catch (error: Exception) {
                 throw IllegalStateException("SCP download failed for $source: ${error.message ?: error::class.java.simpleName}", error)
             } finally {
@@ -1449,6 +1491,8 @@ class SshjTransport(
                 scp.upload(spool.absolutePath, destination)
                 onProgress(1f)
                 TransferHandle("scp-upload-${destination.hashCode()}-${System.currentTimeMillis()}", safeName, 1f, TransferState.Complete)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
             } catch (error: Exception) {
                 throw IllegalStateException("SCP upload failed for $destination: ${error.message ?: error::class.java.simpleName}", error)
             } finally {

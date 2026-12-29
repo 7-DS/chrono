@@ -133,10 +133,12 @@ class ChronoSSHTerminalEngine(
         val current = session ?: return
         val payload = input.copyOf()
         scope.launch(ioLane) {
-            runCatching {
+            try {
                 if (session !== current || disposed) return@launch
                 current.writeTerminal(payload.toString(StandardCharsets.UTF_8))
-            }.onFailure { error ->
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (error: Throwable) {
                 detachFailedSession(current, error)
                 onChanged()
             }
@@ -163,11 +165,14 @@ class ChronoSSHTerminalEngine(
         }
         val current = session ?: return
         scope.launch(ioLane) {
-            runCatching {
+            try {
                 if (session !== current || disposed) return@launch
                 current.resizeTerminal(cols, rws)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (error: Throwable) {
+                detachFailedSession(current, error)
             }
-                .onFailure { error -> detachFailedSession(current, error) }
         }
         onChanged()
     }
@@ -183,11 +188,14 @@ class ChronoSSHTerminalEngine(
         }
         val current = session ?: return
         scope.launch(ioLane) {
-            runCatching {
+            try {
                 if (session !== current || disposed) return@launch
                 current.resizeTerminal(cols, rws)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (error: Throwable) {
+                detachFailedSession(current, error)
             }
-                .onFailure { error -> detachFailedSession(current, error) }
         }
         onChanged()
     }

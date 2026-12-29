@@ -45,9 +45,10 @@ class UptimeMonitoringForegroundService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        lastStartId = startId
         val enabled = intent?.getBooleanExtra(ExtraEnabled, true) ?: true
         if (!enabled) {
-            stopSelf(startId)
+            stopSelfResult(startId)
             return START_NOT_STICKY
         }
         if (monitorJob?.isActive != true) {
@@ -57,12 +58,13 @@ class UptimeMonitoringForegroundService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        val observedStartId = lastStartId
         scope.launch {
             val keepRunning = runCatching {
                 ChronoSSHRepository.isUptimeBackgroundMonitoringEnabled(applicationContext)
             }.getOrDefault(false)
             if (!keepRunning) {
-                stopSelf()
+                stopSelfResult(observedStartId)
             }
         }
         super.onTaskRemoved(rootIntent)
@@ -80,9 +82,9 @@ class UptimeMonitoringForegroundService : Service() {
         while (coroutineContext.isActive) {
             var sleepSeconds = 30L
             try {
-                val settings = repository.loadSettings()
+                val settings = repository.loadSettings(recoverOnCrash = false)
                 if (!settings.uptimeBackgroundMonitoringEnabled) {
-                    stopSelf()
+                    stopSelfResult(lastStartId)
                     break
                 }
                 sleepSeconds = ServerStatusRefreshPolicy.liveLoopSeconds(settings.autoRefreshSeconds).toLong()
@@ -99,7 +101,7 @@ class UptimeMonitoringForegroundService : Service() {
                             message = "TCP probe failed for ${server.host}:${server.port}: ${error.message ?: error::class.java.simpleName}"
                         )
                     }
-                    repository.updateProbeResult(
+                    repository.recordBackgroundProbeResult(
                         serverId = server.id,
                         status = if (result.reachable) ServerStatus.Online else ServerStatus.Offline,
                         latencyMs = result.latencyMs,
@@ -140,6 +142,7 @@ class UptimeMonitoringForegroundService : Service() {
         private const val NotificationId = 42
         private const val NotificationRequestCode = 42
         private const val ExtraEnabled = "enabled"
+        @Volatile private var lastStartId: Int = 0
 
         fun setRunning(context: Context, running: Boolean) {
             val intent = Intent(context, UptimeMonitoringForegroundService::class.java)

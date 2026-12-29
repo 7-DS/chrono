@@ -40,6 +40,8 @@ class Framebuffer(private val session: VncSession) : Closeable {
         Bitmap.Config.ARGB_8888,
     )
     private val frameLock = Any()
+    private val zlibLock = Any()
+    private val zrleLock = Any()
     @Volatile
     private var closed = false
     private val canvas = Canvas(frame)
@@ -60,6 +62,7 @@ class Framebuffer(private val session: VncSession) : Closeable {
         try {
             var pixelsChanged = false
             for (i in 0 until update.numberOfRectangles) {
+                if (closed) return
                 val rect = Rectangle.decode(input)
                 when (rect.encoding) {
                     Encoding.DESKTOP_SIZE -> {
@@ -154,7 +157,7 @@ class Framebuffer(private val session: VncSession) : Closeable {
     }
 
     private fun rectWithinFrame(x: Int, y: Int, w: Int, h: Int): Boolean {
-        if (w <= 0 || h <= 0) return false
+        if (w <= 0 || h <= 0 || closed || frame.isRecycled) return false
         return x >= 0 && y >= 0 && x <= frame.width - w && y <= frame.height - h
     }
 
@@ -167,56 +170,75 @@ class Framebuffer(private val session: VncSession) : Closeable {
         return count.toInt()
     }
 
+    private fun skipFully(input: InputStream, totalBytes: Long) {
+        var remaining = totalBytes
+        val scratch = ByteArray(8192)
+        while (remaining > 0L) {
+            val toRead = minOf(remaining, scratch.size.toLong()).toInt()
+            val n = input.read(scratch, 0, toRead)
+            if (n < 0) throw IOException("Unexpected end of stream")
+            remaining -= n
+        }
+    }
+
     // ---- Raw encoding ----
 
     private fun renderRaw(input: InputStream, x: Int, y: Int, w: Int, h: Int) {
         if (w <= 0 || h <= 0) return
         val pf = requirePixelFormat()
         val numPixels = checkedPixelCount(w, h)
-        val numBytes = numPixels * pf.bytesPerPixel
+        val totalBytes = numPixels.toLong() * pf.bytesPerPixel.toLong()
+        val inBounds = synchronized(frameLock) { rectWithinFrame(x, y, w, h) }
+        if (!inBounds) {
+            skipFully(input, totalBytes)
+            return
+        }
 
         if (pf.bitsPerPixel == 32 && !pf.bigEndian && pf.trueColor &&
             pf.redMax == 255 && pf.greenMax == 255 && pf.blueMax == 255 &&
             pf.redShift == 16 && pf.greenShift == 8 && pf.blueShift == 0
         ) {
-            renderRawFast32(input, x, y, w, h, numPixels, numBytes)
+            renderRawFast32(input, x, y, w, h)
             return
         }
 
-        renderRawGeneric(input, x, y, w, h, pf, numPixels)
+        renderRawGeneric(input, x, y, w, h, pf)
     }
 
     private fun renderRawFast32(
         input: InputStream, x: Int, y: Int, w: Int, h: Int,
-        numPixels: Int, numBytes: Int,
     ) {
-        if (rawBuf.size < numBytes) rawBuf = ByteArray(numBytes)
-        if (pixelBuf.size < numPixels) pixelBuf = IntArray(numPixels)
+        val rowBytes = w * 4
+        if (rawBuf.size < rowBytes) rawBuf = ByteArray(rowBytes)
+        if (pixelBuf.size < w) pixelBuf = IntArray(w)
+        val bb = ByteBuffer.wrap(rawBuf, 0, rowBytes).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer()
 
-        readFully(input, rawBuf, numBytes)
-
-        val bb = ByteBuffer.wrap(rawBuf, 0, numBytes).order(ByteOrder.LITTLE_ENDIAN)
-        bb.asIntBuffer().get(pixelBuf, 0, numPixels)
-
-        for (i in 0 until numPixels) {
-            pixelBuf[i] = pixelBuf[i] or 0xFF000000.toInt()
-        }
-
-        if (rectWithinFrame(x, y, w, h)) {
-            frame.setPixels(pixelBuf, 0, w, x, y, w, h)
+        for (row in 0 until h) {
+            readFully(input, rawBuf, rowBytes)
+            bb.clear()
+            bb.get(pixelBuf, 0, w)
+            for (i in 0 until w) {
+                pixelBuf[i] = pixelBuf[i] or 0xFF000000.toInt()
+            }
+            synchronized(frameLock) {
+                if (!rectWithinFrame(x, y + row, w, 1)) return
+                frame.setPixels(pixelBuf, 0, w, x, y + row, w, 1)
+            }
         }
     }
 
     private fun renderRawGeneric(
-        input: InputStream, x: Int, y: Int, w: Int, h: Int, pf: PixelFormat, numPixels: Int,
+        input: InputStream, x: Int, y: Int, w: Int, h: Int, pf: PixelFormat,
     ) {
-        if (pixelBuf.size < numPixels) pixelBuf = IntArray(numPixels)
-
-        for (i in 0 until numPixels) {
-            pixelBuf[i] = decodePixelColor(input, pf)
-        }
-        if (rectWithinFrame(x, y, w, h)) {
-            frame.setPixels(pixelBuf, 0, w, x, y, w, h)
+        if (pixelBuf.size < w) pixelBuf = IntArray(w)
+        for (row in 0 until h) {
+            for (col in 0 until w) {
+                pixelBuf[col] = decodePixelColor(input, pf)
+            }
+            synchronized(frameLock) {
+                if (!rectWithinFrame(x, y + row, w, 1)) return
+                frame.setPixels(pixelBuf, 0, w, x, y + row, w, 1)
+            }
         }
     }
 
@@ -226,13 +248,15 @@ class Framebuffer(private val session: VncSession) : Closeable {
         val d = DataInputStream(input)
         val srcX = d.readUnsignedShort()
         val srcY = d.readUnsignedShort()
-        if (!rectWithinFrame(srcX, srcY, rect.width, rect.height)) return
-        if (!rectWithinFrame(rect.x, rect.y, rect.width, rect.height)) return
-        val src = Bitmap.createBitmap(frame, srcX, srcY, rect.width, rect.height)
-        try {
-            canvas.drawBitmap(src, rect.x.toFloat(), rect.y.toFloat(), null)
-        } finally {
-            src.recycle()
+        synchronized(frameLock) {
+            if (!rectWithinFrame(srcX, srcY, rect.width, rect.height)) return
+            if (!rectWithinFrame(rect.x, rect.y, rect.width, rect.height)) return
+            val src = Bitmap.createBitmap(frame, srcX, srcY, rect.width, rect.height)
+            try {
+                canvas.drawBitmap(src, rect.x.toFloat(), rect.y.toFloat(), null)
+            } finally {
+                src.recycle()
+            }
         }
     }
 
@@ -247,12 +271,15 @@ class Framebuffer(private val session: VncSession) : Closeable {
         }
         val bgColor = decodePixelColor(input, pf)
 
-        paint.color = bgColor
-        canvas.drawRect(
-            rect.x.toFloat(), rect.y.toFloat(),
-            (rect.x + rect.width).toFloat(), (rect.y + rect.height).toFloat(),
-            paint,
-        )
+        synchronized(frameLock) {
+            if (closed || frame.isRecycled) return
+            paint.color = bgColor
+            canvas.drawRect(
+                rect.x.toFloat(), rect.y.toFloat(),
+                (rect.x + rect.width).toFloat(), (rect.y + rect.height).toFloat(),
+                paint,
+            )
+        }
 
         for (i in 0 until numSubrects) {
             val color = decodePixelColor(input, pf)
@@ -260,12 +287,15 @@ class Framebuffer(private val session: VncSession) : Closeable {
             val sy = d.readUnsignedShort()
             val sw = d.readUnsignedShort()
             val sh = d.readUnsignedShort()
-            paint.color = color
-            canvas.drawRect(
-                (rect.x + sx).toFloat(), (rect.y + sy).toFloat(),
-                (rect.x + sx + sw).toFloat(), (rect.y + sy + sh).toFloat(),
-                paint,
-            )
+            synchronized(frameLock) {
+                if (closed || frame.isRecycled) return
+                paint.color = color
+                canvas.drawRect(
+                    (rect.x + sx).toFloat(), (rect.y + sy).toFloat(),
+                    (rect.x + sx + sw).toFloat(), (rect.y + sy + sh).toFloat(),
+                    paint,
+                )
+            }
         }
     }
 
@@ -284,6 +314,7 @@ class Framebuffer(private val session: VncSession) : Closeable {
 
         for (tileY in 0 until vTiles) {
             for (tileX in 0 until hTiles) {
+                if (closed) return
                 val tx = rect.x + tileX * tileSize
                 val ty = rect.y + tileY * tileSize
                 val tw = tileWidth(tileX, hTiles, rect.width, tileSize)
@@ -303,12 +334,15 @@ class Framebuffer(private val session: VncSession) : Closeable {
                     if (hasBg) lastBg = decodePixelColor(input, pf)
                     if (hasFg) lastFg = decodePixelColor(input, pf)
 
-                    paint.color = lastBg
-                    canvas.drawRect(
-                        tx.toFloat(), ty.toFloat(),
-                        (tx + tw).toFloat(), (ty + th).toFloat(),
-                        paint,
-                    )
+                    synchronized(frameLock) {
+                        if (closed || frame.isRecycled) return
+                        paint.color = lastBg
+                        canvas.drawRect(
+                            tx.toFloat(), ty.toFloat(),
+                            (tx + tw).toFloat(), (ty + th).toFloat(),
+                            paint,
+                        )
+                    }
 
                     if (hasSubrects) {
                         val count = d.readUnsignedByte()
@@ -320,12 +354,15 @@ class Framebuffer(private val session: VncSession) : Closeable {
                             val sy = coords and 0x0f
                             val sw = (dims shr 4) + 1
                             val sh = (dims and 0x0f) + 1
-                            paint.color = color
-                            canvas.drawRect(
-                                (tx + sx).toFloat(), (ty + sy).toFloat(),
-                                (tx + sx + sw).toFloat(), (ty + sy + sh).toFloat(),
-                                paint,
-                            )
+                            synchronized(frameLock) {
+                                if (closed || frame.isRecycled) return
+                                paint.color = color
+                                canvas.drawRect(
+                                    (tx + sx).toFloat(), (ty + sy).toFloat(),
+                                    (tx + sx + sw).toFloat(), (ty + sy + sh).toFloat(),
+                                    paint,
+                                )
+                            }
                         }
                     }
                 }
@@ -349,8 +386,11 @@ class Framebuffer(private val session: VncSession) : Closeable {
         val compressed = ByteArray(compressedLen)
         d.readFully(compressed)
 
-        zlibReader.addCompressed(compressed)
-        renderRaw(zlibReader, rect.x, rect.y, rect.width, rect.height)
+        synchronized(zlibLock) {
+            if (closed) return
+            zlibReader.addCompressed(compressed)
+            renderRaw(zlibReader, rect.x, rect.y, rect.width, rect.height)
+        }
     }
 
     // ---- ZRLE encoding ----
@@ -363,20 +403,32 @@ class Framebuffer(private val session: VncSession) : Closeable {
         }
         val compressed = ByteArray(compressedLen)
         d.readFully(compressed)
-        zrleReader.addCompressed(compressed)
 
         val pf = requirePixelFormat()
         val tileSize = 64
         val hTiles = (rect.width + tileSize - 1) / tileSize
         val vTiles = (rect.height + tileSize - 1) / tileSize
 
-        for (tileY in 0 until vTiles) {
-            for (tileX in 0 until hTiles) {
-                val tx = rect.x + tileX * tileSize
-                val ty = rect.y + tileY * tileSize
-                val tw = tileWidth(tileX, hTiles, rect.width, tileSize)
-                val th = tileWidth(tileY, vTiles, rect.height, tileSize)
-                decodeZrleTile(pf, tx, ty, tw, th)
+        synchronized(zrleLock) {
+            if (closed) return
+            zrleReader.addCompressed(compressed)
+            for (tileY in 0 until vTiles) {
+                for (tileX in 0 until hTiles) {
+                    if (closed) return
+                    val tx = rect.x + tileX * tileSize
+                    val ty = rect.y + tileY * tileSize
+                    val tw = tileWidth(tileX, hTiles, rect.width, tileSize)
+                    val th = tileWidth(tileY, vTiles, rect.height, tileSize)
+                    decodeZrleTile(pf, tx, ty, tw, th)
+                }
+            }
+        }
+    }
+
+    private fun writeTilePixels(buf: IntArray, tx: Int, ty: Int, tw: Int, th: Int) {
+        synchronized(frameLock) {
+            if (rectWithinFrame(tx, ty, tw, th)) {
+                frame.setPixels(buf, 0, tw, tx, ty, tw, th)
             }
         }
     }
@@ -391,13 +443,13 @@ class Framebuffer(private val session: VncSession) : Closeable {
             subencoding == 0 -> {
                 if (pixelBuf.size < numPixels) pixelBuf = IntArray(numPixels)
                 for (i in 0 until numPixels) pixelBuf[i] = readCpixel(pf)
-                if (rectWithinFrame(tx, ty, tw, th)) frame.setPixels(pixelBuf, 0, tw, tx, ty, tw, th)
+                writeTilePixels(pixelBuf, tx, ty, tw, th)
             }
             subencoding == 1 -> {
                 val color = readCpixel(pf)
                 if (pixelBuf.size < numPixels) pixelBuf = IntArray(numPixels)
                 for (i in 0 until numPixels) pixelBuf[i] = color
-                if (rectWithinFrame(tx, ty, tw, th)) frame.setPixels(pixelBuf, 0, tw, tx, ty, tw, th)
+                writeTilePixels(pixelBuf, tx, ty, tw, th)
             }
             subencoding in 2..16 -> {
                 val paletteSize = subencoding
@@ -409,7 +461,7 @@ class Framebuffer(private val session: VncSession) : Closeable {
                 }
                 if (pixelBuf.size < numPixels) pixelBuf = IntArray(numPixels)
                 unpackPaletteIndices(palette, bitsPerIndex, tw, th, pixelBuf)
-                if (rectWithinFrame(tx, ty, tw, th)) frame.setPixels(pixelBuf, 0, tw, tx, ty, tw, th)
+                writeTilePixels(pixelBuf, tx, ty, tw, th)
             }
             subencoding == 128 -> {
                 if (pixelBuf.size < numPixels) pixelBuf = IntArray(numPixels)
@@ -421,7 +473,7 @@ class Framebuffer(private val session: VncSession) : Closeable {
                     for (i in filled until end) pixelBuf[i] = color
                     filled = end
                 }
-                if (rectWithinFrame(tx, ty, tw, th)) frame.setPixels(pixelBuf, 0, tw, tx, ty, tw, th)
+                writeTilePixels(pixelBuf, tx, ty, tw, th)
             }
             subencoding in 130..255 -> {
                 val paletteSize = subencoding - 128
@@ -439,7 +491,7 @@ class Framebuffer(private val session: VncSession) : Closeable {
                     for (i in filled until end) pixelBuf[i] = color
                     filled = end
                 }
-                if (rectWithinFrame(tx, ty, tw, th)) frame.setPixels(pixelBuf, 0, tw, tx, ty, tw, th)
+                writeTilePixels(pixelBuf, tx, ty, tw, th)
             }
             else -> throw VncException("Unsupported ZRLE subencoding: $subencoding")
         }
@@ -615,8 +667,12 @@ class Framebuffer(private val session: VncSession) : Closeable {
                 frame.recycle()
             }
         }
-        try { zlibInflater.end() } catch (_: Exception) {}
-        try { zrleInflater.end() } catch (_: Exception) {}
+        synchronized(zlibLock) {
+            try { zlibInflater.end() } catch (_: Exception) {}
+        }
+        synchronized(zrleLock) {
+            try { zrleInflater.end() } catch (_: Exception) {}
+        }
     }
 
     /**

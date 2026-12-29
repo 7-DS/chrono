@@ -129,10 +129,14 @@ class LocalShellSession(
         }
     }
 
+    private val fdLock = Any()
+
     override suspend fun resizeTerminal(columns: Int, rows: Int) {
-        val fd = masterFd
-        if (!closed.get() && fd >= 0) {
-            PtyBridge.nativeSetSize(fd, rows, columns)
+        synchronized(fdLock) {
+            val fd = masterFd
+            if (!closed.get() && fd >= 0) {
+                PtyBridge.nativeSetSize(fd, rows, columns)
+            }
         }
     }
 
@@ -180,13 +184,16 @@ class LocalShellSession(
     }
 
     private fun closePty() {
-        if (!closed.compareAndSet(false, true)) return
-        val pid = childPid
-        masterFd = -1
-        childPid = -1
-        runCatching { outputStream.close() }
-        runCatching { inputStream.close() }
-        runCatching { masterPfd.close() }
+        val pid: Int
+        synchronized(fdLock) {
+            if (!closed.compareAndSet(false, true)) return
+            pid = childPid
+            masterFd = -1
+            childPid = -1
+            runCatching { outputStream.close() }
+            runCatching { inputStream.close() }
+            runCatching { masterPfd.close() }
+        }
         if (pid > 0) runCatching { android.os.Process.killProcess(pid) }
     }
 

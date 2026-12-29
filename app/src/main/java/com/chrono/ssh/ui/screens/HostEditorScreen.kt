@@ -306,12 +306,13 @@ fun HostEditorScreen(
                 } else {
                     error = null
                     scope.launch {
-                        runCatching {
+                        try {
                             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                val configDir = java.io.File(context.filesDir, "rclone").apply { mkdirs() }
-                                java.io.File(configDir, "rclone.conf").writeText(text)
+                                writeRcloneConfigAtomically(context, text)
                             }
-                        }.onFailure { failure ->
+                        } catch (failure: kotlinx.coroutines.CancellationException) {
+                            throw failure
+                        } catch (failure: Exception) {
                             error = "rclone.conf parsed but could not be saved: ${failure.message ?: failure::class.java.simpleName}"
                         }
                     }
@@ -323,36 +324,43 @@ fun HostEditorScreen(
     val keyImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            runCatching {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val imported = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     context.contentResolver.openInputStream(uri)?.use { input ->
                         KeyMaterialInspector.readPrivateKeyText(input)
-                    }.orEmpty()
+                    } ?: error("Could not open selected key file.")
                 }
-            }.onSuccess { imported ->
                 importPrivateKeyText("File", imported)
-            }.onFailure { failure ->
+            } catch (failure: kotlinx.coroutines.CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
                 error = "Key import failed: ${failure.message ?: failure::class.java.simpleName}"
             }
         }
     }
     val logoImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
+        val persisted = runCatching {
             context.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
+        }.isSuccess
         customLogoUri = uri.toString()
+        if (!persisted) {
+            error = "Selected logo may not persist after app restart (provider did not grant persistent permission)."
+        }
     }
     val rcloneConfigImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            runCatching {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            try {
+                val text = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        readBoundedText(input, 2 * 1024 * 1024, "rclone.conf exceeds 2 MB limit.")
+                    } ?: error("Could not open selected rclone.conf.")
                 }
-            }.onSuccess { text ->
                 loadImportedRcloneConfig(text)
-            }.onFailure { failure ->
+            } catch (failure: kotlinx.coroutines.CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
                 error = "rclone.conf import failed: ${failure.message ?: failure::class.java.simpleName}"
             }
         }
@@ -362,8 +370,8 @@ fun HostEditorScreen(
         prootInstallBusy = true
         prootInstallStatus = "Installing rootfs..."
         scope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) {
+            try {
+                val path = withContext(Dispatchers.IO) {
                     val archiveName = runCatching {
                         context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
                             if (cursor.moveToFirst()) cursor.getString(0) else null
@@ -373,15 +381,17 @@ fun HostEditorScreen(
                         LocalProotRuntime.installRootfsArchive(context, archiveName, input, prootDistroId)
                     } ?: error("Could not open selected archive.")
                 }
-            }.onSuccess { path ->
                 prootRootfsPath = ""
                 prootInstallStatus = "PRoot rootfs installed at $path."
                 error = null
-            }.onFailure { failure ->
+            } catch (failure: kotlinx.coroutines.CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
                 prootInstallStatus = "PRoot rootfs import failed."
                 error = "Rootfs import failed: ${failure.message ?: failure::class.java.simpleName}"
+            } finally {
+                prootInstallBusy = false
             }
-            prootInstallBusy = false
         }
     }
 
@@ -394,18 +404,20 @@ fun HostEditorScreen(
         prootRootfsPath = ""
         prootInstallStatus = "Downloading ${entry.label} ${entry.arch}..."
         scope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) {
+            try {
+                val path = withContext(Dispatchers.IO) {
                     LocalProotRuntime.installCatalogRootfs(context, entry)
                 }
-            }.onSuccess { path ->
                 prootInstallStatus = "PRoot rootfs installed at $path."
                 error = null
-            }.onFailure { failure ->
+            } catch (failure: kotlinx.coroutines.CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
                 prootInstallStatus = "PRoot rootfs download failed."
                 error = "Rootfs download failed: ${failure.message ?: failure::class.java.simpleName}"
+            } finally {
+                prootInstallBusy = false
             }
-            prootInstallBusy = false
         }
     }
 
@@ -488,11 +500,11 @@ fun HostEditorScreen(
             !hostEditorMoshColorsValid(parsedMoshColors) -> error = "Mosh colors must be 8-256."
             !hostEditorMoshPortsValid(moshPortRange) -> error = "Mosh UDP ports must be a port or range like 60000:61000."
             !hostEditorPortValid(parsedEtSshBootstrapPort) || !hostEditorPortValid(parsedEtServerPort) -> error = "ET ports must be between 1 and 65535."
-            parsedVncColorDepth == null || parsedVncTargetFps == null -> error = "VNC display values must be valid numbers."
+            parsedVncColorDepth == null || parsedVncColorDepth !in setOf(8, 16, 24, 32) || parsedVncTargetFps == null || parsedVncTargetFps !in 1..60 -> error = "VNC color depth must be 8/16/24/32 and FPS must be 1-60."
             vncTunnelOverSsh && (parsedVncSshBootstrapPort == null || parsedVncSshBootstrapPort !in 1..65535) -> error = "VNC SSH port must be between 1 and 65535."
-            parsedRdpWidth == null || parsedRdpHeight == null || parsedRdpColorDepth == null -> error = "RDP display values must be valid numbers."
+            parsedRdpWidth == null || parsedRdpWidth !in 320..7680 || parsedRdpHeight == null || parsedRdpHeight !in 240..4320 || parsedRdpColorDepth == null || parsedRdpColorDepth !in setOf(8, 15, 16, 24, 32) -> error = "RDP resolution must be 320x240 to 7680x4320 and depth 8/15/16/24/32."
             rdpTunnelOverSsh && (parsedRdpSshBootstrapPort == null || parsedRdpSshBootstrapPort !in 1..65535) -> error = "RDP SSH port must be between 1 and 65535."
-            parsedFileTransferConcurrency == null -> error = "File transfer concurrency must be a valid number."
+            parsedFileTransferConcurrency == null || parsedFileTransferConcurrency !in 1..8 -> error = "File transfer concurrency must be between 1 and 8."
             !environmentValidation.valid -> error = environmentValidation.errors.firstOrNull()
             proxyJumpHostId != null && selectedJumpHost == null -> error = "Selected jump host is no longer available."
             ProxyJumpPolicy.errorForSelection(draftTarget, proxyJumpHostId, servers) != null -> error = ProxyJumpPolicy.errorForSelection(draftTarget, proxyJumpHostId, servers)
@@ -792,11 +804,10 @@ fun HostEditorScreen(
                     SecondaryDeckButton("Generate Ed25519", Modifier.weight(1f)) {
                         val comment = "${username.ifBlank { "user" }}@${host.ifBlank { "chronossh" }}"
                         scope.launch {
-                            runCatching {
-                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                            try {
+                                val generated = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                                     SshKeyGenerator.ed25519(comment)
                                 }
-                            }.onSuccess { generated ->
                                 credentialType = CredentialType.PrivateKey
                                 credentialSecret = generated.privateKeyPem
                                 selectedCredentialId = null
@@ -804,7 +815,9 @@ fun HostEditorScreen(
                                 credentialPassphrase = ""
                                 savePassphrase = false
                                 error = null
-                            }.onFailure { failure ->
+                            } catch (failure: kotlinx.coroutines.CancellationException) {
+                                throw failure
+                            } catch (failure: Exception) {
                                 error = "Key generation failed: ${failure.message ?: failure::class.java.simpleName}"
                             }
                         }
@@ -812,11 +825,10 @@ fun HostEditorScreen(
                     SecondaryDeckButton("Generate RSA", Modifier.weight(1f)) {
                         val comment = "${username.ifBlank { "user" }}@${host.ifBlank { "chronossh" }}"
                         scope.launch {
-                            runCatching {
-                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                            try {
+                                val generated = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                                     SshKeyGenerator.rsa(comment)
                                 }
-                            }.onSuccess { generated ->
                                 credentialType = CredentialType.PrivateKey
                                 credentialSecret = generated.privateKeyPem
                                 selectedCredentialId = null
@@ -824,7 +836,9 @@ fun HostEditorScreen(
                                 credentialPassphrase = ""
                                 savePassphrase = false
                                 error = null
-                            }.onFailure { failure ->
+                            } catch (failure: kotlinx.coroutines.CancellationException) {
+                                throw failure
+                            } catch (failure: Exception) {
                                 error = "Key generation failed: ${failure.message ?: failure::class.java.simpleName}"
                             }
                         }
@@ -1096,8 +1110,24 @@ fun HostEditorScreen(
                 Spacer(Modifier.height(10.dp))
                 SecondaryDeckButton("Clear Rootfs", Modifier.fillMaxWidth()) {
                     if (!prootInstallBusy) {
-                        LocalProotRuntime.clearRootfs(context, prootDistroId)
-                        prootInstallStatus = prootStatusText(LocalProotRuntime.rootfsStatus(context, ProotProfileConfig(distroId = prootDistroId, rootfsPath = prootRootfsPath, mountHome = prootMountHome)))
+                        val distroId = prootDistroId
+                        val profileConfig = ProotProfileConfig(distroId = distroId, rootfsPath = prootRootfsPath, mountHome = prootMountHome)
+                        prootInstallBusy = true
+                        scope.launch {
+                            try {
+                                val nextStatus = withContext(Dispatchers.IO) {
+                                    LocalProotRuntime.clearRootfs(context, distroId)
+                                    prootStatusText(LocalProotRuntime.rootfsStatus(context, profileConfig))
+                                }
+                                prootInstallStatus = nextStatus
+                            } catch (failure: kotlinx.coroutines.CancellationException) {
+                                throw failure
+                            } catch (failure: Exception) {
+                                error = "Could not clear rootfs: ${failure.message ?: failure::class.java.simpleName}"
+                            } finally {
+                                prootInstallBusy = false
+                            }
+                        }
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -1410,26 +1440,49 @@ fun HostEditorScreen(
                 val encryptedText = pendingEncryptedRcloneConfig ?: return@RcloneConfigPasswordDialog
                 rcloneUnlockBusy = true
                 scope.launch {
-                    val result = withContext(Dispatchers.IO) {
-                        runCatching {
+                    try {
+                        val remotes = withContext(Dispatchers.IO) {
                             val configDir = java.io.File(context.filesDir, "rclone").apply { mkdirs() }
                             val configFile = java.io.File(configDir, "rclone.conf")
-                            configFile.writeText(encryptedText)
-                            RcloneClient(context).unlockAndDumpConfigJson(password)
+                            val previousBackup = if (configFile.exists()) {
+                                java.io.File(configDir, "rclone.conf.bak-${System.nanoTime()}").also { backup ->
+                                    configFile.copyTo(backup, overwrite = true)
+                                }
+                            } else {
+                                null
+                            }
+                            try {
+                                writeRcloneConfigAtomically(context, encryptedText)
+                                val dump = RcloneClient(context).unlockAndDumpConfigJson(password)
+                                RcloneConfigParser.parseDumpJson(dump)
+                                    .filter { it.name.isNotBlank() && it.type.isNotBlank() }
+                            } catch (failure: Throwable) {
+                                if (previousBackup != null && previousBackup.exists()) {
+                                    runCatching {
+                                        if (!previousBackup.renameTo(configFile)) {
+                                            previousBackup.copyTo(configFile, overwrite = true)
+                                        }
+                                    }
+                                } else {
+                                    runCatching { configFile.delete() }
+                                }
+                                throw failure
+                            } finally {
+                                previousBackup?.let { runCatching { it.delete() } }
+                            }
                         }
-                    }
-                    result.onSuccess { dump ->
-                        val remotes = RcloneConfigParser.parseDumpJson(dump)
-                            .filter { it.name.isNotBlank() && it.type.isNotBlank() }
                         importedRcloneRemotes = remotes
                         rcloneUnlockDialogOpen = false
                         pendingEncryptedRcloneConfig = null
                         rcloneRemoteDialogOpen = remotes.isNotEmpty()
                         error = if (remotes.isEmpty()) "Encrypted rclone.conf unlocked, but no usable remotes were found." else null
-                    }.onFailure { failure ->
+                    } catch (failure: kotlinx.coroutines.CancellationException) {
+                        throw failure
+                    } catch (failure: Exception) {
                         error = "Encrypted rclone.conf unlock failed: ${failure.message ?: failure::class.java.simpleName}"
+                    } finally {
+                        rcloneUnlockBusy = false
                     }
-                    rcloneUnlockBusy = false
                 }
             }
         )
@@ -2101,4 +2154,42 @@ private fun hostEditorAccentPresets(): List<ServerAccent> {
         ServerAccent("Rose", 0xFFE11D48),
         ServerAccent("Slate", 0xFF64748B)
     )
+}
+
+private fun writeRcloneConfigAtomically(context: android.content.Context, content: String) {
+    val configDir = java.io.File(context.filesDir, "rclone").apply { mkdirs() }
+    val target = java.io.File(configDir, "rclone.conf")
+    val temp = java.io.File(configDir, "rclone.conf.tmp-${System.nanoTime()}")
+    try {
+        temp.writeText(content)
+        temp.setReadable(false, false)
+        temp.setReadable(true, true)
+        temp.setWritable(false, false)
+        temp.setWritable(true, true)
+        if (!temp.renameTo(target)) {
+            temp.copyTo(target, overwrite = true)
+            target.setReadable(false, false)
+            target.setReadable(true, true)
+            target.setWritable(false, false)
+            target.setWritable(true, true)
+            temp.delete()
+        }
+    } catch (failure: Throwable) {
+        temp.delete()
+        throw failure
+    }
+}
+
+private fun readBoundedText(input: java.io.InputStream, maxBytes: Int, limitMessage: String): String {
+    val output = java.io.ByteArrayOutputStream()
+    val buffer = ByteArray(8 * 1024)
+    var total = 0
+    while (true) {
+        val read = input.read(buffer)
+        if (read <= 0) break
+        total += read
+        check(total <= maxBytes) { limitMessage }
+        output.write(buffer, 0, read)
+    }
+    return output.toString(Charsets.UTF_8.name())
 }

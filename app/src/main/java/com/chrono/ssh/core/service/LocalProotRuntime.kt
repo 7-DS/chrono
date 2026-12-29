@@ -319,8 +319,13 @@ object LocalProotRuntime {
             pendingLongLinkPath = null
             when (type) {
                 '5' -> {
-                    val output = safeOutputFile(canonicalRoot, path)
-                    output.mkdirs()
+                    val trimmed = path.removePrefix("./").trimEnd('/')
+                    if (trimmed.isEmpty() || trimmed == ".") {
+                        // Root directory entry from archives created with `tar -czf ... .`
+                    } else {
+                        val output = safeOutputFile(canonicalRoot, path)
+                        output.mkdirs()
+                    }
                 }
                 '2' -> {
                     val output = safeOutputFile(canonicalRoot, path)
@@ -336,12 +341,15 @@ object LocalProotRuntime {
                     runCatching { Os.symlink(safeLinkTarget, output.absolutePath) }
                 }
                 '0', '\u0000' -> {
+                    require(size >= 0L && size <= MaxExtractedBytes - totalBytes) {
+                        "Tar archive exceeds maximum extracted size."
+                    }
                     totalBytes += size
-                    require(totalBytes <= MaxExtractedBytes) { "Tar archive exceeds maximum extracted size." }
                     val output = safeOutputFile(canonicalRoot, path)
                     output.parentFile?.mkdirs()
                     output.outputStream().use { out -> input.copyExactly(out, size) }
                     output.applyMode(mode)
+                    output.setWritable(true, true)
                 }
                 else -> {
                     error("Unsupported tar entry type '$type' for $path")

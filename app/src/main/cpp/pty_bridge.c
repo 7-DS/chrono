@@ -7,6 +7,7 @@
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <pthread.h>
 #include <android/log.h>
 
 #define TAG "ChronoPtyBridge"
@@ -94,7 +95,17 @@ Java_com_chrono_ssh_core_service_PtyBridge_nativeForkPty(
         ws.ws_col = clamp_winsize(cols);
 
         int masterFd;
-        pid_t pid = forkpty(&masterFd, NULL, NULL, &ws);
+        pid_t pid;
+        static pthread_mutex_t fork_lock = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_lock(&fork_lock);
+        pid = forkpty(&masterFd, NULL, NULL, &ws);
+        if (pid > 0) {
+            int flags = fcntl(masterFd, F_GETFD);
+            if (flags >= 0) {
+                fcntl(masterFd, F_SETFD, flags | FD_CLOEXEC);
+            }
+        }
+        pthread_mutex_unlock(&fork_lock);
 
         if (pid < 0) {
             LOGE("forkpty failed: %s", strerror(errno));
@@ -102,13 +113,14 @@ Java_com_chrono_ssh_core_service_PtyBridge_nativeForkPty(
             buf[1] = errno;
         } else if (pid == 0) {
             // Avoid async-signal-unsafe logging (LOGE) after forkpty in multi-threaded process.
+            int maxFd = (int)sysconf(_SC_OPEN_MAX);
+            if (maxFd < 0 || maxFd > 1024) maxFd = 1024;
+            for (int fd = 3; fd < maxFd; fd++) {
+                close(fd);
+            }
             execve(cmd, argv, envp);
             _exit(127);
         } else {
-            int flags = fcntl(masterFd, F_GETFD);
-            if (flags >= 0) {
-                fcntl(masterFd, F_SETFD, flags | FD_CLOEXEC);
-            }
             buf[0] = masterFd;
             buf[1] = pid;
         }

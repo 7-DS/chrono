@@ -135,8 +135,10 @@ fun SettingsScreen(
     var exportExpectsEncrypted by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     var encryptExportOpen by remember { mutableStateOf(false) }
     var pendingEncryptedImport by remember { mutableStateOf<String?>(null) }
+    var backupCryptoBusy by remember { mutableStateOf(false) }
     var hostShareImportOpen by remember { mutableStateOf(false) }
     var pinDialogMode by remember { mutableStateOf<PinDialogMode?>(null) }
+    var pinBusy by remember { mutableStateOf(false) }
     var securityStatus by remember { mutableStateOf<String?>(null) }
     var headingFontStatus by remember { mutableStateOf<String?>(null) }
     var pendingHeadingFontTargetName by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
@@ -203,33 +205,33 @@ fun SettingsScreen(
     }
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
+        val shouldMerge = importWillMerge
         scope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.use { readBoundedSettingsText(it) }.orEmpty()
+            try {
+                val text = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { readBoundedSettingsText(it) }
+                        ?: error("Could not open selected backup file.")
                 }
-            }.map { text ->
-                if (BackupEncryptionCodec.isEncrypted(text)) {
+                val report = if (BackupEncryptionCodec.isEncrypted(text)) {
                     pendingEncryptedImport = text
                     null
                 } else {
-                    if (importWillMerge) onImportBackupMetadata(text) else onInspectBackupImport(text)
+                    if (shouldMerge) onImportBackupMetadata(text) else onInspectBackupImport(text)
                 }
+                backupStatus = report?.let(::backupReportMessage) ?: "Encrypted backup selected. Enter passphrase."
+                if (report != null) importWillMerge = false
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                backupStatus = "Import check failed: ${error.message ?: error::class.java.simpleName}"
             }
-                .onSuccess { report ->
-                    backupStatus = report?.let(::backupReportMessage) ?: "Encrypted backup selected. Enter passphrase."
-                    if (report != null) importWillMerge = false
-                }
-                .onFailure {
-                    backupStatus = "Import check failed: ${it.message ?: it::class.java.simpleName}"
-                }
         }
     }
     val hostQrImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) {
+            try {
+                val payload = withContext(Dispatchers.IO) {
                     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     context.contentResolver.openInputStream(uri)?.use { stream ->
                         BitmapFactory.decodeStream(stream, null, bounds)
@@ -253,80 +255,181 @@ fun SettingsScreen(
                         bitmap.recycle()
                     }
                 }
-            }.onSuccess { payload ->
                 backupStatus = onImportHostShareLink(payload)
-            }.onFailure {
-                backupStatus = "QR import failed: ${it.message ?: it::class.java.simpleName}"
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                backupStatus = "QR import failed: ${error.message ?: error::class.java.simpleName}"
             }
         }
     }
     val sshConfigImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.use { readBoundedSettingsText(it) }.orEmpty()
+            try {
+                val text = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { readBoundedSettingsText(it) }
+                        ?: error("Could not open selected SSH config file.")
                 }
-            }.onSuccess { text ->
                 backupStatus = onImportOpenSshConfig(text)
-            }.onFailure {
-                backupStatus = "SSH config import failed: ${it.message ?: it::class.java.simpleName}"
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                backupStatus = "SSH config import failed: ${error.message ?: error::class.java.simpleName}"
             }
         }
     }
     pinDialogMode?.let { mode ->
         PinLockDialog(
             mode = mode,
-            hasExistingPin = appLockPinUsable(settings),
-            onDismiss = { pinDialogMode = null },
+            hasExistingPin = appLockPinUsable(currentSettings),
+            busy = pinBusy,
+            onDismiss = { if (!pinBusy) pinDialogMode = null },
             onConfirm = { currentPin, nextPin ->
+                if (pinBusy) return@PinLockDialog
                 when (mode) {
                     PinDialogMode.Set -> {
                         PinLockPolicy.validatePin(nextPin)?.let { error ->
                             securityStatus = error
                         } ?: scope.launch {
-                            val result = withContext(Dispatchers.Default) { PinLockPolicy.hashPin(nextPin) }
-                            val nextSettings = settings.copy(appLockPinHash = result.hash, appLockPinSalt = result.salt)
-                            onSettingsChange(nextSettings)
-                            securityStatus = "App lock is on. Use Lock Now to test it, or leave and return to the app."
-                            pinDialogMode = null
+                            pinBusy = true
+                            try {
+                                val result = withContext(Dispatchers.Default) { PinLockPolicy.hashPin(nextPin) }
+                                val nextSettings = currentSettings.copy(appLockPinHash = result.hash, appLockPinSalt = result.salt)
+                                onSettingsChange(nextSettings)
+                                securityStatus = "App lock is on. Use Lock Now to test it, or leave and return to the app."
+                                pinDialogMode = null
+                            } finally {
+                                pinBusy = false
+                            }
                         }
                     }
                     PinDialogMode.Change -> {
                         scope.launch {
-                            val currentOk = withContext(Dispatchers.Default) {
-                                PinLockPolicy.verify(currentPin, settings.appLockPinHash, settings.appLockPinSalt)
-                            }
-                            if (!currentOk) {
-                                securityStatus = "Current PIN is incorrect."
-                            } else {
-                                val validationError = PinLockPolicy.validatePin(nextPin)
-                                if (validationError != null) {
-                                    securityStatus = validationError
-                                } else {
-                                    val result = withContext(Dispatchers.Default) { PinLockPolicy.hashPin(nextPin) }
-                                    val nextSettings = settings.copy(appLockPinHash = result.hash, appLockPinSalt = result.salt)
-                                    onSettingsChange(nextSettings)
-                                    securityStatus = "PIN changed."
-                                    pinDialogMode = null
+                            pinBusy = true
+                            try {
+                                val existing = currentSettings
+                                val currentOk = withContext(Dispatchers.Default) {
+                                    PinLockPolicy.verify(currentPin, existing.appLockPinHash, existing.appLockPinSalt)
                                 }
+                                if (!currentOk) {
+                                    securityStatus = "Current PIN is incorrect."
+                                } else {
+                                    val validationError = PinLockPolicy.validatePin(nextPin)
+                                    if (validationError != null) {
+                                        securityStatus = validationError
+                                    } else {
+                                        val result = withContext(Dispatchers.Default) { PinLockPolicy.hashPin(nextPin) }
+                                        val nextSettings = currentSettings.copy(appLockPinHash = result.hash, appLockPinSalt = result.salt)
+                                        onSettingsChange(nextSettings)
+                                        securityStatus = "PIN changed."
+                                        pinDialogMode = null
+                                    }
+                                }
+                            } finally {
+                                pinBusy = false
                             }
                         }
                     }
                     PinDialogMode.Disable -> {
                         scope.launch {
-                            val currentOk = withContext(Dispatchers.Default) {
-                                PinLockPolicy.verify(currentPin, settings.appLockPinHash, settings.appLockPinSalt)
-                            }
-                            if (currentOk) {
-                                val nextSettings = settings.copy(appLockPinHash = null, appLockPinSalt = null, appLockBiometricEnabled = false)
-                                onSettingsChange(nextSettings)
-                                securityStatus = "App lock disabled."
-                                pinDialogMode = null
-                            } else {
-                                securityStatus = "Current PIN is incorrect."
+                            pinBusy = true
+                            try {
+                                val existing = currentSettings
+                                val currentOk = withContext(Dispatchers.Default) {
+                                    PinLockPolicy.verify(currentPin, existing.appLockPinHash, existing.appLockPinSalt)
+                                }
+                                if (currentOk) {
+                                    val nextSettings = currentSettings.copy(appLockPinHash = null, appLockPinSalt = null, appLockBiometricEnabled = false)
+                                    onSettingsChange(nextSettings)
+                                    securityStatus = "App lock disabled."
+                                    pinDialogMode = null
+                                } else {
+                                    securityStatus = "Current PIN is incorrect."
+                                }
+                            } finally {
+                                pinBusy = false
                             }
                         }
+                    }
+                }
+            }
+        )
+    }
+    if (encryptExportOpen) {
+        BackupPassphraseDialog(
+            title = "Encrypt backup",
+            action = "Export",
+            requireConfirmation = true,
+            busy = backupCryptoBusy,
+            onDismiss = { if (!backupCryptoBusy) encryptExportOpen = false },
+            onConfirm = { passphrase ->
+                if (backupCryptoBusy) return@BackupPassphraseDialog
+                val passChars = passphrase.toCharArray()
+                scope.launch {
+                    backupCryptoBusy = true
+                    try {
+                        val encrypted = withContext(Dispatchers.Default) {
+                            BackupEncryptionCodec.encryptToString(backupContent, passChars)
+                        }
+                        exportExpectsEncrypted = true
+                        pendingExportText = encrypted
+                        encryptExportOpen = false
+                        exportLauncher.launch("ChronoSSH-${System.currentTimeMillis()}.chronossh.enc")
+                    } catch (error: kotlinx.coroutines.CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        backupStatus = "Encryption failed: ${error.message ?: error::class.java.simpleName}"
+                    } finally {
+                        passChars.fill('\u0000')
+                        backupCryptoBusy = false
+                    }
+                }
+            }
+        )
+    }
+    if (hostShareImportOpen) {
+        HostShareLinkImportDialog(
+            onDismiss = { hostShareImportOpen = false },
+            onImport = { payload ->
+                backupStatus = onImportHostShareLink(payload)
+                hostShareImportOpen = false
+            }
+        )
+    }
+    pendingEncryptedImport?.let { encryptedText ->
+        BackupPassphraseDialog(
+            title = "Decrypt backup",
+            action = if (importWillMerge) "Import" else "Check",
+            requireConfirmation = false,
+            busy = backupCryptoBusy,
+            onDismiss = {
+                if (!backupCryptoBusy) {
+                    pendingEncryptedImport = null
+                    importWillMerge = false
+                }
+            },
+            onConfirm = { passphrase ->
+                if (backupCryptoBusy) return@BackupPassphraseDialog
+                val passChars = passphrase.toCharArray()
+                val shouldMerge = importWillMerge
+                scope.launch {
+                    backupCryptoBusy = true
+                    try {
+                        val plainText = withContext(Dispatchers.Default) {
+                            BackupEncryptionCodec.decryptToString(encryptedText, passChars)
+                        }
+                        val report = if (shouldMerge) onImportBackupMetadata(plainText) else onInspectBackupImport(plainText)
+                        backupStatus = backupReportMessage(report)
+                        pendingEncryptedImport = null
+                        importWillMerge = false
+                    } catch (error: kotlinx.coroutines.CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        backupStatus = "Decrypt failed: ${error.message ?: error::class.java.simpleName}"
+                    } finally {
+                        passChars.fill('\u0000')
+                        backupCryptoBusy = false
                     }
                 }
             }
@@ -437,73 +540,6 @@ fun SettingsScreen(
             }
         }
         return
-    }
-    if (encryptExportOpen) {
-        BackupPassphraseDialog(
-            title = "Encrypt backup",
-            action = "Export",
-            requireConfirmation = true,
-            onDismiss = { encryptExportOpen = false },
-            onConfirm = { passphrase ->
-                val passChars = passphrase.toCharArray()
-                scope.launch {
-                    runCatching {
-                        withContext(Dispatchers.Default) {
-                            BackupEncryptionCodec.encryptToString(backupContent, passChars)
-                        }
-                    }.onSuccess { encrypted ->
-                        exportExpectsEncrypted = true
-                        pendingExportText = encrypted
-                        encryptExportOpen = false
-                        exportLauncher.launch("ChronoSSH-${System.currentTimeMillis()}.chronossh.enc")
-                    }.onFailure {
-                        backupStatus = "Encryption failed: ${it.message ?: it::class.java.simpleName}"
-                    }.also {
-                        passChars.fill('\u0000')
-                    }
-                }
-            }
-        )
-    }
-    if (hostShareImportOpen) {
-        HostShareLinkImportDialog(
-            onDismiss = { hostShareImportOpen = false },
-            onImport = { payload ->
-                backupStatus = onImportHostShareLink(payload)
-                hostShareImportOpen = false
-            }
-        )
-    }
-    pendingEncryptedImport?.let { encryptedText ->
-        BackupPassphraseDialog(
-            title = "Decrypt backup",
-            action = if (importWillMerge) "Import" else "Check",
-            requireConfirmation = false,
-            onDismiss = {
-                pendingEncryptedImport = null
-                importWillMerge = false
-            },
-            onConfirm = { passphrase ->
-                val passChars = passphrase.toCharArray()
-                val shouldMerge = importWillMerge
-                scope.launch {
-                    runCatching {
-                        val plainText = withContext(Dispatchers.Default) {
-                            BackupEncryptionCodec.decryptToString(encryptedText, passChars)
-                        }
-                        if (shouldMerge) onImportBackupMetadata(plainText) else onInspectBackupImport(plainText)
-                    }.onSuccess { report ->
-                        backupStatus = backupReportMessage(report)
-                        pendingEncryptedImport = null
-                        importWillMerge = false
-                    }.onFailure {
-                        backupStatus = "Decrypt failed: ${it.message ?: it::class.java.simpleName}"
-                    }.also {
-                        passChars.fill('\u0000')
-                    }
-                }
-            }
-        )
     }
     Column(
         modifier = Modifier
@@ -1280,6 +1316,7 @@ private fun HeadingFontRow(
 private fun PinLockDialog(
     mode: PinDialogMode,
     hasExistingPin: Boolean,
+    busy: Boolean = false,
     onDismiss: () -> Unit,
     onConfirm: (currentPin: String, nextPin: String) -> Unit
 ) {
@@ -1289,10 +1326,10 @@ private fun PinLockDialog(
     val needsCurrent = hasExistingPin && mode != PinDialogMode.Set
     val needsNext = mode != PinDialogMode.Disable
     val pinError = if (needsNext) PinLockPolicy.validatePin(nextPin) else null
-    val confirmEnabled = (!needsCurrent || currentPin.isNotBlank()) &&
+    val confirmEnabled = !busy && (!needsCurrent || currentPin.isNotBlank()) &&
         (!needsNext || (pinError == null && nextPin == confirmPin))
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!busy) onDismiss() },
         title = {
             Text(
                 when (mode) {
@@ -1340,7 +1377,7 @@ private fun PinLockDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(enabled = !busy, onClick = onDismiss) {
                 Text("Cancel", color = DeckColors.SecondaryText, fontWeight = FontWeight.Bold)
             }
         },
@@ -1442,14 +1479,15 @@ private fun BackupPassphraseDialog(
     title: String,
     action: String,
     requireConfirmation: Boolean,
+    busy: Boolean = false,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit
 ) {
     var passphrase by remember { mutableStateOf("") }
     var confirmation by remember { mutableStateOf("") }
-    val confirmEnabled = backupPassphraseConfirmEnabled(passphrase, confirmation, requireConfirmation)
+    val confirmEnabled = !busy && backupPassphraseConfirmEnabled(passphrase, confirmation, requireConfirmation)
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!busy) onDismiss() },
         title = { Text(title, color = DeckColors.PrimaryText, fontWeight = FontWeight.Black) },
         text = {
             Column {
@@ -1486,7 +1524,7 @@ private fun BackupPassphraseDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(enabled = !busy, onClick = onDismiss) {
                 Text("Cancel", color = DeckColors.SecondaryText, fontWeight = FontWeight.Bold)
             }
         },

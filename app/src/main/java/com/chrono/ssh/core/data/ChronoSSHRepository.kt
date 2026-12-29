@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
+import kotlinx.coroutines.launch
 import com.chrono.ssh.core.model.AppSettings
 import com.chrono.ssh.core.model.ConnectionCommand
 import com.chrono.ssh.core.model.ConnectionEvent
@@ -369,10 +370,27 @@ internal object BackupImportReferencePolicy {
     ): BackupImportReferencePruneResult {
         val credentialIds = credentials.map { it.id }.toSet()
         val serverIds = servers.map { it.id }.toSet()
+        val sanitizedJumpById = servers.associate { server ->
+            server.id to server.proxyJumpHostId?.takeIf { it in serverIds && it != server.id }
+        }.toMutableMap()
+        // Break any multi-hop ProxyJump cycles (e.g. A -> B -> A) deterministically.
+        for (serverId in sanitizedJumpById.keys.toList()) {
+            val visited = mutableSetOf(serverId)
+            var currentId = serverId
+            while (true) {
+                val nextId = sanitizedJumpById[currentId] ?: break
+                if (nextId in visited) {
+                    sanitizedJumpById[currentId] = null
+                    break
+                }
+                visited += nextId
+                currentId = nextId
+            }
+        }
         val cleanedServers = servers.map { server ->
             server.copy(
                 credentialId = server.credentialId?.takeIf { it in credentialIds },
-                proxyJumpHostId = server.proxyJumpHostId?.takeIf { it in serverIds && it != server.id }
+                proxyJumpHostId = sanitizedJumpById[server.id]
             )
         }
         val keptForwards = forwards.filter { it.serverId in serverIds }
@@ -498,13 +516,17 @@ class ChronoSSHRepository(private val context: Context) {
     val sftpBookmarks = mutableStateListOf<SftpBookmark>()
     val transfers = mutableStateListOf<TransferRecord>()
     private val collectingMetricsFor = mutableSetOf<String>()
-    private val lastMetricsAttemptAt = mutableMapOf<String, Long>()
-    private val forwardRuntimeTokens = mutableMapOf<String, Long>()
-    private var forwardRuntimeTokenCounter = 0L
-    private val lastMetricDetailsAt = mutableMapOf<String, Long>()
+    private val lastMetricsAttemptAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val forwardRuntimeTokens = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val forwardRuntimeTokenCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    private val startingForwardIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val repositoryScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO
+    )
+    private val lastMetricDetailsAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
     @Volatile private var cachedAutoRefreshSeconds: Int? = null
-    private val lastMetricsSkipDiagnosticAt = mutableMapOf<String, Long>()
-    private val lastNoisyEventAt = mutableMapOf<String, Long>()
+    private val lastMetricsSkipDiagnosticAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val lastNoisyEventAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
     val sshTransport: SshTransport = SshjTransport(
         context = context.applicationContext,
         secretStore = secretStore,
@@ -570,7 +592,7 @@ class ChronoSSHRepository(private val context: Context) {
         }
     }
 
-    fun loadSettings(): AppSettings {
+    fun loadSettings(recoverOnCrash: Boolean = true): AppSettings {
         return runCatching {
             val lines = synchronized(fileLock) {
                 if (!settingsFile.exists()) return@runCatching defaultSettings().also { cachedAutoRefreshSeconds = it.autoRefreshSeconds }
@@ -634,8 +656,9 @@ class ChronoSSHRepository(private val context: Context) {
                 appLockBiometricEnabled = values["appLockBiometricEnabled"]?.toBooleanStrictOrNull() ?: false,
                 appLockRenderArmedAtEpochMillis = values["appLockRenderArmedAtEpochMillis"]?.toLongOrNull()?.takeIf { it > 0L }
             )
-            val cleanSettings = recoverAppLockAfterCrash(sanitizeLoadedSettings(loadedSettings))
-            if (cleanSettings != loadedSettings) saveSettings(cleanSettings)
+            val sanitized = sanitizeLoadedSettings(loadedSettings)
+            val cleanSettings = if (recoverOnCrash) recoverAppLockAfterCrash(sanitized) else sanitized
+            if (recoverOnCrash && cleanSettings != loadedSettings) saveSettings(cleanSettings)
             cachedAutoRefreshSeconds = cleanSettings.autoRefreshSeconds
             cleanSettings
         }.getOrElse {
@@ -714,9 +737,13 @@ class ChronoSSHRepository(private val context: Context) {
         }
     }
 
-    fun upsertServer(server: ServerProfile) {
+    fun validateServerProfile(server: ServerProfile) {
         requireValidProxyJump(server)
         requireUniqueServerEndpoint(server)
+    }
+
+    fun upsertServer(server: ServerProfile) {
+        validateServerProfile(server)
         val index = servers.indexOfFirst { it.id == server.id }
         if (index >= 0) {
             servers[index] = server
@@ -832,7 +859,14 @@ class ChronoSSHRepository(private val context: Context) {
         val removedForwards = forwards.filter { it.serverId == serverId }
         removedForwards.forEach { forward ->
             invalidateForwardRuntime(forward.id)
-            runCatching { sshTransport.stopForward(forward.id) }
+            try {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    sshTransport.stopForward(forward.id)
+                }
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (_: Exception) {
+            }
         }
         val removedTransfers = transfers.filter { it.serverId == serverId }
         removedTransfers.forEach { transfer ->
@@ -1079,6 +1113,22 @@ class ChronoSSHRepository(private val context: Context) {
         passphrase: String = "",
         savePassphrase: Boolean = false
     ): Credential? {
+        mergePasswordsMutex.lock()
+        try {
+            return upsertCredentialDraftLocked(existingId, label, type, secret, passphrase, savePassphrase)
+        } finally {
+            mergePasswordsMutex.unlock()
+        }
+    }
+
+    private suspend fun upsertCredentialDraftLocked(
+        existingId: String?,
+        label: String,
+        type: CredentialType,
+        secret: String,
+        passphrase: String = "",
+        savePassphrase: Boolean = false
+    ): Credential? {
         val existing = existingId?.let { id -> credentials.firstOrNull { it.id == id } }
         if (existing == null && secret.isBlank()) return null
         require(existing == null || existing.type == type || secret.isNotBlank()) {
@@ -1108,7 +1158,12 @@ class ChronoSSHRepository(private val context: Context) {
         val oldPayloadRef = existing?.encryptedPayloadRef?.takeIf { it.startsWith("secret-") }
         var createdPayloadRef: String? = null
         val encryptedRef = if (secret.isNotBlank()) {
-            val stored = secretStore.storeSecret(cleanLabel, secret.toByteArray(Charsets.UTF_8))
+            val secretBytes = secret.toByteArray(Charsets.UTF_8)
+            val stored = try {
+                secretStore.storeSecret(cleanLabel, secretBytes)
+            } finally {
+                secretBytes.fill(0)
+            }
             createdPayloadRef = stored
             stored
         } else {
@@ -1125,7 +1180,12 @@ class ChronoSSHRepository(private val context: Context) {
         val nextPassphraseRef = try {
             when (passphraseAction) {
                 CredentialPassphraseAction.StoreNew -> {
-                    val stored = secretStore.storeSecret("$cleanLabel passphrase", passphrase.toByteArray(Charsets.UTF_8))
+                    val passBytes = passphrase.toByteArray(Charsets.UTF_8)
+                    val stored = try {
+                        secretStore.storeSecret("$cleanLabel passphrase", passBytes)
+                    } finally {
+                        passBytes.fill(0)
+                    }
                     createdPassphraseRef = stored
                     stored
                 }
@@ -1133,6 +1193,9 @@ class ChronoSSHRepository(private val context: Context) {
                 CredentialPassphraseAction.DeleteExisting -> null
                 CredentialPassphraseAction.None -> null
             }
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            createdPayloadRef?.deleteSecretQuietly()
+            throw error
         } catch (error: Exception) {
             createdPayloadRef?.deleteSecretQuietly()
             throw error
@@ -1210,24 +1273,23 @@ class ChronoSSHRepository(private val context: Context) {
     }
 
     suspend fun deleteCredential(credentialId: String) {
-        val credential = credentials.firstOrNull { it.id == credentialId }
-        credential?.encryptedPayloadRef
-            ?.takeIf { it.startsWith("secret-") }
-            ?.let {
-                try {
-                    secretStore.deleteSecret(it)
-                } catch (_: Exception) {
-                }
+        mergePasswordsMutex.lock()
+        try {
+            val credential = credentials.firstOrNull { it.id == credentialId }
+            val result = CredentialDeletePolicy.delete(credentials, servers, credentialId)
+            credentials.clear()
+            credentials.addAll(result.credentials)
+            result.servers.forEachIndexed { index, server ->
+                if (servers[index] !== server) servers[index] = server
             }
-        credential?.passphraseRef?.deleteSecretQuietly()
-        val result = CredentialDeletePolicy.delete(credentials, servers, credentialId)
-        credentials.clear()
-        credentials.addAll(result.credentials)
-        result.servers.forEachIndexed { index, server ->
-            if (servers[index] !== server) servers[index] = server
+            if (result.deleted) saveCredentials()
+            if (result.unlinkedCount > 0) saveServers()
+            // Delete secrets only after metadata is committed so cancellation cannot leave dangling refs.
+            credential?.encryptedPayloadRef?.deleteSecretQuietly()
+            credential?.passphraseRef?.deleteSecretQuietly()
+        } finally {
+            mergePasswordsMutex.unlock()
         }
-        if (result.deleted) saveCredentials()
-        if (result.unlinkedCount > 0) saveServers()
     }
 
     fun credentialFor(server: ServerProfile): Credential? {
@@ -1245,6 +1307,15 @@ class ChronoSSHRepository(private val context: Context) {
         return mergePasswordsMutex.lock().let { try { mergeDuplicatePasswordCredentialsLocked() } finally { mergePasswordsMutex.unlock() } }
     }
 
+    private fun credentialMetadataKey(cred: Credential): String = buildString {
+        append(cred.label.trim()); append('\u0000')
+        append(cred.username.trim()); append('\u0000')
+        append(cred.group.trim()); append('\u0000')
+        append(cred.tags.map { it.trim() }.filter { it.isNotEmpty() }.sorted().joinToString(",")); append('\u0000')
+        append(cred.notes.trim()); append('\u0000')
+        append(if (cred.favorite) "1" else "0")
+    }
+
     private suspend fun mergeDuplicatePasswordCredentialsLocked(): Int {
         val passwordCreds = credentials.filter {
             it.type == CredentialType.Password && it.encryptedPayloadRef.startsWith("secret-")
@@ -1252,50 +1323,62 @@ class ChronoSSHRepository(private val context: Context) {
         if (passwordCreds.size < 2) return 0
         val groups = LinkedHashMap<String, MutableList<Credential>>()
         for (cred in passwordCreds) {
-            val secret = try {
-                secretStore.loadSecret(cred.encryptedPayloadRef).toString(Charsets.UTF_8)
+            val secretBytes = try {
+                secretStore.loadSecret(cred.encryptedPayloadRef)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
             } catch (_: Exception) {
                 continue // Can't read the payload — never merge on an unverified secret.
             }
-            val signature = buildString {
-                append(cred.label.trim()); append('\u0000')
-                append(cred.username.trim()); append('\u0000')
-                append(cred.group.trim()); append('\u0000')
-                append(cred.tags.map { it.trim() }.filter { it.isNotEmpty() }.sorted().joinToString(",")); append('\u0000')
-                append(cred.notes.trim()); append('\u0000')
-                append(if (cred.favorite) "1" else "0"); append('\u0000')
-                append(secret)
+            val signature = try {
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                val metaBytes = credentialMetadataKey(cred).toByteArray(Charsets.UTF_8)
+                digest.update(metaBytes)
+                digest.update(0.toByte())
+                digest.update(secretBytes)
+                digest.digest().joinToString("") { "%02x".format(it) }
+            } finally {
+                secretBytes.fill(0)
             }
             groups.getOrPut(signature) { mutableListOf() }.add(cred)
         }
         var mergedCount = 0
         var credentialsChanged = false
         var serversChanged = false
+        val secretsToDelete = mutableListOf<String>()
         for (group in groups.values) {
             if (group.size < 2) continue
-            val survivor = group.minByOrNull { it.createdAtEpochMillis } ?: group.first()
+            val survivorSnapshot = group.minByOrNull { it.createdAtEpochMillis } ?: group.first()
+            val liveSurvivor = credentials.firstOrNull {
+                it.id == survivorSnapshot.id &&
+                    it.type == CredentialType.Password &&
+                    it.encryptedPayloadRef == survivorSnapshot.encryptedPayloadRef &&
+                    credentialMetadataKey(it) == credentialMetadataKey(survivorSnapshot)
+            } ?: continue
             for (dup in group) {
-                if (dup.id == survivor.id) continue
+                if (dup.id == liveSurvivor.id) continue
+                val liveDup = credentials.firstOrNull {
+                    it.id == dup.id &&
+                        it.type == CredentialType.Password &&
+                        it.encryptedPayloadRef == dup.encryptedPayloadRef &&
+                        credentialMetadataKey(it) == credentialMetadataKey(dup)
+                } ?: continue
                 servers.forEachIndexed { index, server ->
-                    if (server.credentialId == dup.id) {
-                        servers[index] = server.copy(credentialId = survivor.id)
+                    if (server.credentialId == liveDup.id) {
+                        servers[index] = server.copy(credentialId = liveSurvivor.id)
                         serversChanged = true
                     }
                 }
-                dup.encryptedPayloadRef.takeIf { it.startsWith("secret-") }?.let {
-                    try {
-                        secretStore.deleteSecret(it)
-                    } catch (_: Exception) {
-                    }
-                }
-                dup.passphraseRef?.deleteSecretQuietly()
-                credentials.removeAll { it.id == dup.id }
+                liveDup.encryptedPayloadRef.takeIf { it.startsWith("secret-") }?.let(secretsToDelete::add)
+                liveDup.passphraseRef?.takeIf { it.startsWith("secret-") }?.let(secretsToDelete::add)
+                credentials.removeAll { it.id == liveDup.id }
                 credentialsChanged = true
                 mergedCount++
             }
         }
         if (credentialsChanged) saveCredentials()
         if (serversChanged) saveServers()
+        secretsToDelete.forEach { it.deleteSecretQuietly() }
         if (mergedCount > 0) {
             appendEvent("vault", ConnectionEventLevel.Info, "Merged $mergedCount duplicate password ${if (mergedCount == 1) "identity" else "identities"}.")
         }
@@ -1430,11 +1513,14 @@ class ChronoSSHRepository(private val context: Context) {
                 return Result.failure(IllegalStateException("Approve the SSH host key before running container actions."))
         }
         appendEvent(server.id, ConnectionEventLevel.Info, "Running container action: $command")
-        val session = runCatching { sshTransport.connect(server, credential) }
-            .getOrElse { error ->
-                appendEvent(server.id, ConnectionEventLevel.Error, "Container action connection failed: ${error.message ?: error::class.java.simpleName}")
-                return Result.failure(error)
-            }
+        val session = try {
+            sshTransport.connect(server, credential)
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            appendEvent(server.id, ConnectionEventLevel.Error, "Container action connection failed: ${error.message ?: error::class.java.simpleName}")
+            return Result.failure(error)
+        }
         return try {
             val result = session.execute(command, timeoutSeconds = 20L)
             if (result.exitCode == 0) {
@@ -1446,11 +1532,13 @@ class ChronoSSHRepository(private val context: Context) {
                 appendEvent(server.id, ConnectionEventLevel.Error, "Container action failed: $detail")
                 Result.failure(IllegalStateException(detail))
             }
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
         } catch (error: Exception) {
             appendEvent(server.id, ConnectionEventLevel.Error, "Container action failed: ${error.message ?: error::class.java.simpleName}")
             Result.failure(error)
         } finally {
-            session.close()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { session.close() }
         }
     }
 
@@ -1467,11 +1555,14 @@ class ChronoSSHRepository(private val context: Context) {
                 return Result.failure(IllegalStateException("Approve the SSH host key before inspecting containers."))
         }
         appendEvent(server.id, ConnectionEventLevel.Info, "Collecting container ${action.trim().lowercase()} for ${target.ifBlank { engine }}.")
-        val session = runCatching { sshTransport.connect(server, credential) }
-            .getOrElse { error ->
-                appendEvent(server.id, ConnectionEventLevel.Error, "Container inspection connection failed: ${error.message ?: error::class.java.simpleName}")
-                return Result.failure(error)
-            }
+        val session = try {
+            sshTransport.connect(server, credential)
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            appendEvent(server.id, ConnectionEventLevel.Error, "Container inspection connection failed: ${error.message ?: error::class.java.simpleName}")
+            return Result.failure(error)
+        }
         return try {
             val result = session.execute(command, timeoutSeconds = 12L)
             val output = HostInfoCommandPolicy.display(result.stdout.ifBlank { result.stderr })
@@ -1482,11 +1573,13 @@ class ChronoSSHRepository(private val context: Context) {
                 appendEvent(server.id, ConnectionEventLevel.Warning, "Container inspection returned exit ${result.exitCode}: ${target.ifBlank { engine }}")
                 Result.success(output.ifBlank { "Command exited ${result.exitCode}." })
             }
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
         } catch (error: Exception) {
             appendEvent(server.id, ConnectionEventLevel.Error, "Container inspection failed: ${error.message ?: error::class.java.simpleName}")
             Result.failure(error)
         } finally {
-            session.close()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { session.close() }
         }
     }
 
@@ -1502,11 +1595,14 @@ class ChronoSSHRepository(private val context: Context) {
                 return Result.failure(IllegalStateException("Approve the SSH host key before running service actions."))
         }
         appendEvent(server.id, ConnectionEventLevel.Info, "Running service action: $command")
-        val session = runCatching { sshTransport.connect(server, credential) }
-            .getOrElse { error ->
-                appendEvent(server.id, ConnectionEventLevel.Error, "Service action connection failed: ${error.message ?: error::class.java.simpleName}")
-                return Result.failure(error)
-            }
+        val session = try {
+            sshTransport.connect(server, credential)
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            appendEvent(server.id, ConnectionEventLevel.Error, "Service action connection failed: ${error.message ?: error::class.java.simpleName}")
+            return Result.failure(error)
+        }
         return try {
             val result = session.execute(command, timeoutSeconds = 20L)
             if (result.exitCode == 0) {
@@ -1518,11 +1614,13 @@ class ChronoSSHRepository(private val context: Context) {
                 appendEvent(server.id, ConnectionEventLevel.Error, "Service action failed: $detail")
                 Result.failure(IllegalStateException(detail))
             }
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
         } catch (error: Exception) {
             appendEvent(server.id, ConnectionEventLevel.Error, "Service action failed: ${error.message ?: error::class.java.simpleName}")
             Result.failure(error)
         } finally {
-            session.close()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { session.close() }
         }
     }
 
@@ -1538,11 +1636,14 @@ class ChronoSSHRepository(private val context: Context) {
                 return Result.failure(IllegalStateException("Approve the SSH host key before inspecting services."))
         }
         appendEvent(server.id, ConnectionEventLevel.Info, "Collecting service ${action.trim().lowercase()} for $unit.")
-        val session = runCatching { sshTransport.connect(server, credential) }
-            .getOrElse { error ->
-                appendEvent(server.id, ConnectionEventLevel.Error, "Service inspection connection failed: ${error.message ?: error::class.java.simpleName}")
-                return Result.failure(error)
-            }
+        val session = try {
+            sshTransport.connect(server, credential)
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            appendEvent(server.id, ConnectionEventLevel.Error, "Service inspection connection failed: ${error.message ?: error::class.java.simpleName}")
+            return Result.failure(error)
+        }
         return try {
             val result = session.execute(command, timeoutSeconds = 12L)
             val output = HostInfoCommandPolicy.display(result.stdout.ifBlank { result.stderr })
@@ -1553,11 +1654,13 @@ class ChronoSSHRepository(private val context: Context) {
                 appendEvent(server.id, ConnectionEventLevel.Warning, "Service inspection returned exit ${result.exitCode}: $unit")
                 Result.success(output.ifBlank { "Command exited ${result.exitCode}." })
             }
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
         } catch (error: Exception) {
             appendEvent(server.id, ConnectionEventLevel.Error, "Service inspection failed: ${error.message ?: error::class.java.simpleName}")
             Result.failure(error)
         } finally {
-            session.close()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { session.close() }
         }
     }
 
@@ -1573,11 +1676,14 @@ class ChronoSSHRepository(private val context: Context) {
                 return Result.failure(IllegalStateException("Approve the SSH host key before running process actions."))
         }
         appendEvent(server.id, ConnectionEventLevel.Info, "Running process action: $command")
-        val session = runCatching { sshTransport.connect(server, credential) }
-            .getOrElse { error ->
-                appendEvent(server.id, ConnectionEventLevel.Error, "Process action connection failed: ${error.message ?: error::class.java.simpleName}")
-                return Result.failure(error)
-            }
+        val session = try {
+            sshTransport.connect(server, credential)
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            appendEvent(server.id, ConnectionEventLevel.Error, "Process action connection failed: ${error.message ?: error::class.java.simpleName}")
+            return Result.failure(error)
+        }
         return try {
             val result = session.execute(command, timeoutSeconds = 10L)
             if (result.exitCode == 0) {
@@ -1589,11 +1695,13 @@ class ChronoSSHRepository(private val context: Context) {
                 appendEvent(server.id, ConnectionEventLevel.Error, "Process action failed: $detail")
                 Result.failure(IllegalStateException(detail))
             }
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
         } catch (error: Exception) {
             appendEvent(server.id, ConnectionEventLevel.Error, "Process action failed: ${error.message ?: error::class.java.simpleName}")
             Result.failure(error)
         } finally {
-            session.close()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { session.close() }
         }
     }
 
@@ -1607,11 +1715,14 @@ class ChronoSSHRepository(private val context: Context) {
                 return Result.failure(IllegalStateException("Approve the SSH host key before collecting host info."))
         }
         appendEvent(server.id, ConnectionEventLevel.Info, "Collecting host info over SSH.")
-        val session = runCatching { sshTransport.connect(server, credential) }
-            .getOrElse { error ->
-                appendEvent(server.id, ConnectionEventLevel.Error, "Host info connection failed: ${error.message ?: error::class.java.simpleName}")
-                return Result.failure(error)
-            }
+        val session = try {
+            sshTransport.connect(server, credential)
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            appendEvent(server.id, ConnectionEventLevel.Error, "Host info connection failed: ${error.message ?: error::class.java.simpleName}")
+            return Result.failure(error)
+        }
         return try {
             val result = session.execute(HostInfoCommandPolicy.command, timeoutSeconds = 12L)
             val output = HostInfoCommandPolicy.display(result.stdout.ifBlank { result.stderr })
@@ -1622,11 +1733,13 @@ class ChronoSSHRepository(private val context: Context) {
                 appendEvent(server.id, ConnectionEventLevel.Warning, "Host info returned exit ${result.exitCode}.")
                 Result.success(output)
             }
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
         } catch (error: Exception) {
             appendEvent(server.id, ConnectionEventLevel.Error, "Host info failed: ${error.message ?: error::class.java.simpleName}")
             Result.failure(error)
         } finally {
-            session.close()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { session.close() }
         }
     }
 
@@ -1739,11 +1852,14 @@ class ChronoSSHRepository(private val context: Context) {
         val metricsCollector = SshMetricsCollector()
         try {
             lastMetricsAttemptAt[server.id] = System.currentTimeMillis()
-            val detectedServer = runCatching { detectAndPersistHostOs(server, session) }
-                .onFailure { error ->
-                    appendEvent(server.id, ConnectionEventLevel.Warning, "OS detection skipped: ${error.message ?: error::class.java.simpleName}")
-                }
-                .getOrDefault(server)
+            val detectedServer = try {
+                detectAndPersistHostOs(server, session)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                appendEvent(server.id, ConnectionEventLevel.Warning, "OS detection skipped: ${error.message ?: error::class.java.simpleName}")
+                server
+            }
             val collected = metricsCollector.collect(detectedServer, session).copy(latencyMs = latency)
             val displaySnapshot = MetricSnapshotMergePolicy.merge(snapshots[server.id], collected)
             snapshots[server.id] = displaySnapshot
@@ -1776,7 +1892,7 @@ class ChronoSSHRepository(private val context: Context) {
             snapshots[server.id] = current.copy(status = failureStatus, collectedAtEpochMillis = System.currentTimeMillis())
             appendEvent(server.id, ConnectionEventLevel.Error, "Metrics failed: ${error.message ?: error::class.java.simpleName}")
         } finally {
-            if (closeWhenDone) session.close()
+            if (closeWhenDone) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { session.close() }
         }
     }
 
@@ -1843,72 +1959,85 @@ class ChronoSSHRepository(private val context: Context) {
         val current = forwards[index]
         val running = forwardStatuses[current.id]?.active == true
         if (!running) {
-            val validation = PortForwardValidator.validate(current)
-            if (!validation.valid) {
-                forwardStatuses[current.id] = ForwardRuntimePolicy.failed(current, validation.errors.joinToString(" "))
-                appendEvent(current.serverId, ConnectionEventLevel.Error, "Forward validation failed: ${validation.errors.joinToString(" ")}")
-                return
-            }
-            val next = validation.normalized!!.copy(enabled = false)
-            val server = servers.firstOrNull { it.id == next.serverId }
-            if (server == null) {
+            if (!startingForwardIds.add(current.id)) return
+            var runtimeToken = 0L
+            try {
+                val validation = PortForwardValidator.validate(current)
+                if (!validation.valid) {
+                    forwardStatuses[current.id] = ForwardRuntimePolicy.failed(current, validation.errors.joinToString(" "))
+                    appendEvent(current.serverId, ConnectionEventLevel.Error, "Forward validation failed: ${validation.errors.joinToString(" ")}")
+                    return
+                }
+                val next = validation.normalized!!.copy(enabled = false)
+                val server = servers.firstOrNull { it.id == next.serverId }
+                if (server == null) {
                     setForwardFailed(next, "Host profile no longer exists.")
                     return
-            }
-            val credential = credentialFor(server)
-            val knownHost = knownHostFor(server)
-            when {
-                credential?.secretBacked != true -> {
-                    setForwardFailed(next, "Link a saved password or private key before starting this tunnel.")
-                    return
                 }
-                knownHost?.trusted != true -> {
-                    setForwardFailed(next, "Approve this host key before starting a tunnel.")
-                    return
+                val credential = credentialFor(server)
+                val knownHost = knownHostFor(server)
+                when {
+                    credential?.secretBacked != true -> {
+                        setForwardFailed(next, "Link a saved password or private key before starting this tunnel.")
+                        return
+                    }
+                    knownHost?.trusted != true -> {
+                        setForwardFailed(next, "Approve this host key before starting a tunnel.")
+                        return
+                    }
                 }
-            }
-            forwards[index] = next
-            saveForwards()
-            forwardStatuses[next.id] = ForwardRuntimePolicy.starting(next)
-            appendEvent(next.serverId, ConnectionEventLevel.Info, "Starting ${next.type.displayName()} forward ${next.routeLabel()}")
-            val runtimeToken = nextForwardRuntimeToken(next.id)
-            val onClosed = forwardClosedHandler(next, runtimeToken)
-            try {
-                val status = when (next.type) {
-                    PortForwardType.Local -> sshTransport.startLocalForward(server, credential, next, onClosed)
-                    PortForwardType.Remote -> sshTransport.startRemoteForward(server, credential, next, onClosed)
-                    PortForwardType.DynamicSocks -> sshTransport.startDynamicSocksForward(server, credential, next, onClosed)
-                }
-                if (forwardRuntimeTokens[next.id] == runtimeToken) {
-                    forwardStatuses[next.id] = status
-                    appendEvent(next.serverId, ConnectionEventLevel.Success, status.lastMessage)
-                } else {
+                val currentIndex = forwards.indexOfFirst { it.id == next.id }
+                if (currentIndex < 0) return
+                forwards[currentIndex] = next
+                saveForwards()
+                forwardStatuses[next.id] = ForwardRuntimePolicy.starting(next)
+                appendEvent(next.serverId, ConnectionEventLevel.Info, "Starting ${next.type.displayName()} forward ${next.routeLabel()}")
+                runtimeToken = nextForwardRuntimeToken(next.id)
+                val onClosed = forwardClosedHandler(next, runtimeToken)
+                try {
+                    val status = when (next.type) {
+                        PortForwardType.Local -> sshTransport.startLocalForward(server, credential, next, onClosed)
+                        PortForwardType.Remote -> sshTransport.startRemoteForward(server, credential, next, onClosed)
+                        PortForwardType.DynamicSocks -> sshTransport.startDynamicSocksForward(server, credential, next, onClosed)
+                    }
+                    if (forwardRuntimeTokens[next.id] == runtimeToken) {
+                        forwardStatuses[next.id] = status
+                        appendEvent(next.serverId, ConnectionEventLevel.Success, status.lastMessage)
+                    } else {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                            runCatching { sshTransport.stopForward(next.id) }
+                        }
+                    }
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    if (forwardRuntimeTokens[next.id] == runtimeToken) {
+                        invalidateForwardRuntime(next.id)
+                    }
                     kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
                         runCatching { sshTransport.stopForward(next.id) }
                     }
+                    throw error
+                } catch (error: Exception) {
+                    if (forwardRuntimeTokens[next.id] == runtimeToken) {
+                        setForwardFailed(next, error.message ?: error::class.java.simpleName)
+                    }
                 }
-            } catch (error: kotlinx.coroutines.CancellationException) {
-                if (forwardRuntimeTokens[next.id] == runtimeToken) {
-                    invalidateForwardRuntime(next.id)
-                }
-                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                    runCatching { sshTransport.stopForward(next.id) }
-                }
-                throw error
-            } catch (error: Exception) {
-                if (forwardRuntimeTokens[next.id] == runtimeToken) {
-                    setForwardFailed(next, error.message ?: error::class.java.simpleName)
-                }
+            } finally {
+                startingForwardIds.remove(current.id)
             }
             return
         }
         invalidateForwardRuntime(current.id)
-        sshTransport.stopForward(current.id)
+        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            sshTransport.stopForward(current.id)
+        }
         val next = current.copy(enabled = false)
-        forwards[index] = next
-        saveForwards()
-        forwardStatuses[next.id] = ForwardRuntimePolicy.stopped(next)
-        appendEvent(next.serverId, ConnectionEventLevel.Info, "Stopped ${next.type.displayName()} forward ${next.routeLabel()}")
+        val currentIndex = forwards.indexOfFirst { it.id == current.id }
+        if (currentIndex >= 0) {
+            forwards[currentIndex] = next
+            saveForwards()
+            forwardStatuses[next.id] = ForwardRuntimePolicy.stopped(next)
+            appendEvent(next.serverId, ConnectionEventLevel.Info, "Stopped ${next.type.displayName()} forward ${next.routeLabel()}")
+        }
     }
 
     suspend fun startAutoStartForwards() {
@@ -1930,7 +2059,7 @@ class ChronoSSHRepository(private val context: Context) {
     }
 
     private fun nextForwardRuntimeToken(ruleId: String): Long {
-        val token = ++forwardRuntimeTokenCounter
+        val token = forwardRuntimeTokenCounter.incrementAndGet()
         forwardRuntimeTokens[ruleId] = token
         return token
     }
@@ -2297,7 +2426,9 @@ class ChronoSSHRepository(private val context: Context) {
                 ).joinToString("|") { escape(it) }
             )
             appendLine("[servers]")
-            servers.forEach { appendLine(encodeServer(it)) }
+            servers.forEach { server ->
+                appendLine(encodeServer(server.copy(wakeOnLan = server.wakeOnLan?.copy(secureOnPassword = null))))
+            }
             appendLine("[credentials]")
             credentials.forEach { credential ->
                 appendLine(encodeCredential(credential.copy(encryptedPayloadRef = "excluded", passphraseRef = null)))
@@ -2402,14 +2533,14 @@ class ChronoSSHRepository(private val context: Context) {
             // and passphrase refs instead of clobbering them with the import-required sentinel
             // (which would strand the stored secret and break auth after restart).
             val existing = stagedCredentials.firstOrNull { it.id == sanitized.id }
-            val merged = if (existing != null && existing.type == sanitized.type) {
-                sanitized.copy(
+            val merged = when {
+                existing != null && existing.type == sanitized.type -> sanitized.copy(
                     encryptedPayloadRef = existing.encryptedPayloadRef,
                     passphraseRef = existing.passphraseRef,
                     lastUsedEpochMillis = existing.lastUsedEpochMillis
                 )
-            } else {
-                sanitized
+                existing != null -> sanitized.copy(id = "cred-import-${UUID.randomUUID()}")
+                else -> sanitized
             }
             stagedCredentials.upsertByIdWithStats(merged.id, merged) { it.id }
         }
@@ -2502,9 +2633,16 @@ class ChronoSSHRepository(private val context: Context) {
         sftpBookmarks.addAll(stagedSftpBookmarks)
         transfers.clear()
         transfers.addAll(stagedTransfers)
-        val stoppedForwardIds = forwardStatuses.keys - retainedForwardStatusIds
+        val stoppedForwardIds = (forwardStatuses.keys - retainedForwardStatusIds).toList()
         stoppedForwardIds.forEach(::invalidateForwardRuntime)
         forwardStatuses.keys.retainAll(retainedForwardStatusIds)
+        if (stoppedForwardIds.isNotEmpty()) {
+            repositoryScope.launch {
+                stoppedForwardIds.forEach { id ->
+                    runCatching { sshTransport.stopForward(id) }
+                }
+            }
+        }
         val retainedServerIds = servers.map { it.id }.toSet()
         snapshots.keys.retainAll(retainedServerIds)
         servers.forEach { server -> snapshots.putIfAbsent(server.id, seedSnapshot(server.id)) }
@@ -2559,6 +2697,49 @@ class ChronoSSHRepository(private val context: Context) {
         return runCatching { loadServers().filter { it.monitoringConfig.enabled } }.getOrDefault(emptyList())
     }
 
+    fun recordBackgroundProbeResult(serverId: String, status: ServerStatus, latencyMs: Int?, message: String) {
+        val now = System.currentTimeMillis()
+        val snapshot = unavailableSnapshot(serverId).copy(
+            status = status,
+            latencyMs = latencyMs,
+            collectedAtEpochMillis = now
+        )
+        val level = when (status) {
+            ServerStatus.Online -> ConnectionEventLevel.Success
+            ServerStatus.Connecting -> ConnectionEventLevel.Info
+            ServerStatus.Unknown -> ConnectionEventLevel.Warning
+            ServerStatus.Offline -> ConnectionEventLevel.Error
+        }
+        synchronized(fileLock) {
+            if (status == ServerStatus.Online || status == ServerStatus.Offline) {
+                val existingHistory = loadUptimeHistory().groupBy { it.serverId }.toMutableMap()
+                val updated = MetricHistoryRetentionPolicy.retain(
+                    existingHistory[serverId].orEmpty() + snapshot,
+                    now
+                )
+                existingHistory[serverId] = updated
+                val persisted = existingHistory.values.flatMap { MetricHistoryRetentionPolicy.retain(it, now) }
+                writeFileAtomically(uptimeHistoryFile, persisted.joinToString("\n") { UptimeHistoryPersistencePolicy.encode(it) })
+            }
+            if (!shouldSuppressNoisyEvent(serverId, message, now)) {
+                val event = ConnectionEvent(
+                    id = UUID.randomUUID().toString(),
+                    serverId = serverId,
+                    atEpochMillis = now,
+                    level = level,
+                    message = message
+                )
+                val normalized = ConnectionEventPersistencePolicy.normalizePersisted(event)
+                if (normalized != null) {
+                    val existingEvents = loadEvents().groupBy { it.serverId }.toMutableMap()
+                    existingEvents[serverId] = (existingEvents[serverId].orEmpty() + normalized).takeLast(80)
+                    val persistedEvents = existingEvents.values.flatten().sortedBy { it.atEpochMillis }.takeLast(220)
+                    writeFileAtomically(eventsFile, persistedEvents.joinToString("\n") { encodeEvent(it) })
+                }
+            }
+        }
+    }
+
     private fun saveServers() {
         writeFileAtomically(serversFile, servers.joinToString("\n") { encodeServer(it) })
     }
@@ -2577,9 +2758,12 @@ class ChronoSSHRepository(private val context: Context) {
     }
 
     private fun saveUptimeHistory() {
-        val samples = metricHistory.values.flatten()
-            .filter { it.status == ServerStatus.Online || it.status == ServerStatus.Offline }
-            .let { MetricHistoryRetentionPolicy.retain(it, System.currentTimeMillis()) }
+        val now = System.currentTimeMillis()
+        val samples = metricHistory.values.flatMap { list ->
+            list
+                .filter { it.status == ServerStatus.Online || it.status == ServerStatus.Offline }
+                .let { MetricHistoryRetentionPolicy.retain(it, now) }
+        }
         writeFileAtomically(uptimeHistoryFile, samples.joinToString("\n") { UptimeHistoryPersistencePolicy.encode(it) })
     }
 
@@ -3061,7 +3245,9 @@ class ChronoSSHRepository(private val context: Context) {
     private suspend fun String.deleteSecretQuietly() {
         if (!startsWith("secret-")) return
         try {
-            secretStore.deleteSecret(this)
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                secretStore.deleteSecret(this@deleteSecretQuietly)
+            }
         } catch (_: Exception) {
         }
     }

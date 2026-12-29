@@ -294,15 +294,22 @@ class ChronoSSHTerminalView(context: Context) : View(context) {
         showKeyboard()
     }
 
+    private var pendingReactivateInput: Runnable? = null
+    private var pendingRearmInput: Runnable? = null
+
     fun reactivateInputAfterResume() {
         post {
             clearFocus()
             requestFocus()
             armInputForFocusedTerminal(showKeyboard = keyboardRequested)
         }
-        postDelayed({
-            if (hasFocus()) armInputForFocusedTerminal(showKeyboard = keyboardRequested)
-        }, 160L)
+        pendingReactivateInput?.let(::removeCallbacks)
+        val runnable = Runnable {
+            pendingReactivateInput = null
+            if (isAttachedToWindow && hasFocus()) armInputForFocusedTerminal(showKeyboard = keyboardRequested)
+        }
+        pendingReactivateInput = runnable
+        postDelayed(runnable, 160L)
     }
 
     fun rearmInputAfterTerminalAction(showKeyboard: Boolean = false) {
@@ -311,9 +318,13 @@ class ChronoSSHTerminalView(context: Context) : View(context) {
         inputArmed = true
         if (!hasFocus()) requestFocus()
         reactivateInputConnection(showKeyboard)
-        postDelayed({
-            if (hasFocus()) reactivateInputConnection(showKeyboard)
-        }, 80L)
+        pendingRearmInput?.let(::removeCallbacks)
+        val runnable = Runnable {
+            pendingRearmInput = null
+            if (isAttachedToWindow && hasFocus()) reactivateInputConnection(showKeyboard)
+        }
+        pendingRearmInput = runnable
+        postDelayed(runnable, 80L)
     }
 
     fun clearKeyboardRequest() {
@@ -457,6 +468,10 @@ class ChronoSSHTerminalView(context: Context) : View(context) {
         velocityTracker = null
         pendingSoftInputRetry?.let(::removeCallbacks)
         pendingSoftInputRetry = null
+        pendingReactivateInput?.let(::removeCallbacks)
+        pendingReactivateInput = null
+        pendingRearmInput?.let(::removeCallbacks)
+        pendingRearmInput = null
         stopDirectionalSwipeRepeat()
         super.onDetachedFromWindow()
     }

@@ -102,6 +102,8 @@ class MoshTransport(
 
     private fun monotonicMs(): Long = System.nanoTime() / 1_000_000L
 
+    private val stateLock = Any()
+
     /**
      * Start the transport: opens UDP socket on IO thread, begins receive and send loops.
      */
@@ -113,8 +115,10 @@ class MoshTransport(
                 val created = try {
                     MoshConnection(serverIp, port, crypto, socketProvider)
                 } catch (e: Exception) {
-                    logger.e(TAG, "Failed to create UDP connection", e)
-                    onDisconnect?.invoke(false)
+                    if (!closed) {
+                        logger.e(TAG, "Failed to create UDP connection", e)
+                        onDisconnect?.invoke(false)
+                    }
                     return@launch
                 }
                 val startChildren = synchronized(lifecycleLock) {
@@ -224,11 +228,18 @@ class MoshTransport(
     private fun processInstruction(inst: TransportInstruction) {
         packetsReceived++
 
-        // Update server's acknowledgement of our state
-        if (inst.ackNum > serverAckedOurNum) {
-            val oldAck = serverAckedOurNum
-            serverAckedOurNum = inst.ackNum
-            userStream.pruneAcked(serverAckedOurNum)
+        // Update server's acknowledgement of our state atomically with pruning
+        val oldAck = synchronized(stateLock) {
+            if (inst.ackNum > serverAckedOurNum) {
+                val prev = serverAckedOurNum
+                serverAckedOurNum = inst.ackNum
+                userStream.pruneAcked(serverAckedOurNum)
+                prev
+            } else {
+                -1L
+            }
+        }
+        if (oldAck >= 0L) {
             retransmitCount.set(0) // server got our data, reset backoff
             logger.d(TAG, "Server acked our state: $oldAck → ${inst.ackNum}")
         }
@@ -279,22 +290,24 @@ class MoshTransport(
                 val hasNewAck = remoteStateNum > lastAckSent
                 val needsRetransmit = currentNum > serverAckedOurNum
 
-                val referenceRecv = if (lastReceiveTimeMs > 0L) lastReceiveTimeMs else startTimeMs
+                val hasReceivedAny = lastReceiveTimeMs > 0L
+                val referenceRecv = if (hasReceivedAny) lastReceiveTimeMs else startTimeMs
+                val deadThresholdMs = if (hasReceivedAny) SESSION_DEAD_MS else INITIAL_CONNECT_DEAD_MS
                 val recvAge = now - referenceRecv
                 if (referenceRecv > 0L) {
                     _secondsUntilDisconnect.value = if (recvAge > STALL_DISPLAY_MS) {
-                        ((SESSION_DEAD_MS - recvAge + 999) / 1000).coerceAtLeast(0L).toInt()
+                        ((deadThresholdMs - recvAge + 999) / 1000).coerceAtLeast(0L).toInt()
                     } else {
                         null
                     }
-                    if (recvAge > SESSION_DEAD_MS) {
+                    if (recvAge > deadThresholdMs) {
                         logger.d(TAG, "Server unresponsive for ${recvAge}ms, disconnecting")
                         _secondsUntilDisconnect.value = 0
                         close()
-                        onDisconnect?.invoke(lastReceiveTimeMs > 0L)
+                        onDisconnect?.invoke(hasReceivedAny)
                         return
                     }
-                    if (recvAge > NETWORK_STALL_MS && !stallRebound) {
+                    if (hasReceivedAny && recvAge > NETWORK_STALL_MS && !stallRebound) {
                         logger.d(TAG, "No packets for ${recvAge}ms, rebinding socket")
                         connection?.rebindSocket()
                         stallRebound = true
@@ -337,26 +350,29 @@ class MoshTransport(
     private fun sendState() {
         if (closed) return
         try {
-            val currentNum = userStream.size
-            val diff = userStream.diffFrom(serverAckedOurNum)
+            val (oldNum, currentNum, diff) = synchronized(stateLock) {
+                val acked = serverAckedOurNum
+                val cur = userStream.size
+                Triple(acked, cur, userStream.diffFrom(acked))
+            }
             val instruction = TransportInstruction.newBuilder()
                 .setProtocolVersion(PROTOCOL_VERSION)
-                .setOldNum(serverAckedOurNum)
+                .setOldNum(oldNum)
                 .setNewNum(currentNum)
                 .setAckNum(remoteStateNum)
-                .setThrowawayNum(serverAckedOurNum)
+                .setThrowawayNum(oldNum)
                 .setDiff(com.google.protobuf.ByteString.copyFrom(diff))
                 .build()
             connection?.sendInstruction(instruction) ?: return
             packetsSent++
-            val isRetransmit = currentNum == lastSentNewNum && currentNum > serverAckedOurNum
+            val isRetransmit = currentNum == lastSentNewNum && currentNum > oldNum
             if (packetsSent <= 3L || diff.isNotEmpty()) {
-                logger.d(TAG, "sendState #$packetsSent: oldNum=$serverAckedOurNum newNum=$currentNum ackNum=$remoteStateNum diffSize=${diff.size}${if (isRetransmit) " RETRANSMIT" else ""}")
+                logger.d(TAG, "sendState #$packetsSent: oldNum=$oldNum newNum=$currentNum ackNum=$remoteStateNum diffSize=${diff.size}${if (isRetransmit) " RETRANSMIT" else ""}")
             }
             lastSendTimeMs = monotonicMs()
             lastAckSent = remoteStateNum
 
-            if (currentNum == lastSentNewNum && currentNum > serverAckedOurNum) {
+            if (currentNum == lastSentNewNum && currentNum > oldNum) {
                 retransmitCount.incrementAndGet() // same data resent
             } else {
                 retransmitCount.set(0)
@@ -377,6 +393,7 @@ class MoshTransport(
         const val STALL_DISPLAY_MS = 4_000L
         const val NETWORK_STALL_MS = 6_000L
         const val SESSION_DEAD_MS = 8_000L
+        const val INITIAL_CONNECT_DEAD_MS = 15_000L
         const val KEEPALIVE_INTERVAL_MS = 3000L
         const val RECV_TIMEOUT_MS = 250
     }

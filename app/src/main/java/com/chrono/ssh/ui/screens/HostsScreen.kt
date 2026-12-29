@@ -247,6 +247,7 @@ fun HostsScreen(
     }
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    val qrScope = rememberCoroutineScope()
     var hostShareStatus by remember { mutableStateOf<String?>(null) }
     var qrShare by remember { mutableStateOf<ShareQrPayload?>(null) }
 
@@ -256,12 +257,24 @@ fun HostsScreen(
         hostShareStatus = "Host link ready to share: ${server.name}"
     }
 
-    fun shareHostQr(server: ServerProfile) {
-        shareQrImage(context, hostSharePayload(server)).onSuccess {
-            hostShareStatus = "Host QR ready to share: ${server.name}"
-        }.onFailure {
-            hostShareStatus = "QR share failed: ${it.message ?: it::class.java.simpleName}"
+    fun launchQrShare(payload: ShareQrPayload, onSuccessMessage: String? = null) {
+        qrScope.launch {
+            try {
+                val shareIntent = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    buildQrShareIntent(context, payload).getOrThrow()
+                }
+                context.startActivity(Intent.createChooser(shareIntent, "Share QR for ${payload.title}"))
+                if (onSuccessMessage != null) hostShareStatus = onSuccessMessage
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                hostShareStatus = "QR share failed: ${error.message ?: error::class.java.simpleName}"
+            }
         }
+    }
+
+    fun shareHostQr(server: ServerProfile) {
+        launchQrShare(hostSharePayload(server), "Host QR ready to share: ${server.name}")
     }
 
     qrShare?.let { payload ->
@@ -272,11 +285,7 @@ fun HostsScreen(
                 clipboard.setText(AnnotatedString(payload.link))
                 hostShareStatus = "${payload.title} link copied"
             },
-            onShareQr = {
-                shareQrImage(context, payload).onFailure {
-                    hostShareStatus = "QR share failed: ${it.message ?: it::class.java.simpleName}"
-                }
-            }
+            onShareQr = { launchQrShare(payload) }
         )
     }
 
@@ -841,10 +850,14 @@ private fun shareTextLink(context: Context, subject: String, link: String) {
     }
 }
 
-private fun shareQrImage(context: Context, payload: ShareQrPayload): Result<Unit> = runCatching {
+private fun buildQrShareIntent(context: Context, payload: ShareQrPayload): Result<Intent> = runCatching {
     val matrix = HostShareQrCodec.encode(payload.link, size = 512) ?: error("Could not render QR.")
     val bitmap = hostShareQrBitmap(matrix)
     val shareDir = File(context.cacheDir, "host-qr-shares").apply { mkdirs() }
+    val cutoff = System.currentTimeMillis() - 60L * 60L * 1000L
+    shareDir.listFiles()?.forEach { file ->
+        if (file.lastModified() < cutoff) runCatching { file.delete() }
+    }
     val safeId = payload.safeId.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "share" }
     val shareFile = File(shareDir, "$safeId-${System.currentTimeMillis()}.png")
     try {
@@ -855,13 +868,12 @@ private fun shareQrImage(context: Context, payload: ShareQrPayload): Result<Unit
         bitmap.recycle()
     }
     val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", shareFile)
-    val share = Intent(Intent.ACTION_SEND).apply {
+    Intent(Intent.ACTION_SEND).apply {
         type = "image/png"
         putExtra(Intent.EXTRA_SUBJECT, payload.title)
         putExtra(Intent.EXTRA_STREAM, uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
-    context.startActivity(Intent.createChooser(share, "Share QR for ${payload.title}"))
 }
 
 @Composable
@@ -903,12 +915,15 @@ private fun ShareQrDialog(
 }
 
 private fun hostShareQrBitmap(matrix: HostShareQrMatrix): Bitmap {
-    return Bitmap.createBitmap(matrix.width, matrix.height, Bitmap.Config.ARGB_8888).apply {
-        for (y in 0 until matrix.height) {
-            for (x in 0 until matrix.width) {
-                setPixel(x, y, if (matrix.dark(x, y)) AndroidColor.BLACK else AndroidColor.WHITE)
-            }
+    val pixels = IntArray(matrix.width * matrix.height)
+    var offset = 0
+    for (y in 0 until matrix.height) {
+        for (x in 0 until matrix.width) {
+            pixels[offset++] = if (matrix.dark(x, y)) AndroidColor.BLACK else AndroidColor.WHITE
         }
+    }
+    return Bitmap.createBitmap(matrix.width, matrix.height, Bitmap.Config.ARGB_8888).apply {
+        setPixels(pixels, 0, matrix.width, 0, 0, matrix.width, matrix.height)
     }
 }
 
@@ -1041,24 +1056,24 @@ private fun TransferSection(
             selectedServerId = null
         }
     }
-    var currentPath by remember(browserStateKey, selectedServerId) {
+    var currentPath by remember(browserStateKey) {
         val server = servers.firstOrNull { it.id == selectedServerId }
         mutableStateOf(server?.let { SftpPathResolver.defaultStartPath(it, bookmarks) }.orEmpty())
     }
-    var allEntries by remember(browserStateKey, selectedServerId) { mutableStateOf<List<SftpEntry>>(emptyList()) }
-    var entries by remember(browserStateKey, selectedServerId) { mutableStateOf<List<SftpEntry>>(emptyList()) }
-    var browserStatus by remember(browserStateKey, selectedServerId) { mutableStateOf(if (selectedServerId == null) "Select a host" else "SFTP closed") }
-    val localRuntime = remember(browserStateKey, selectedServerId) { SftpWorkspaceRuntime() }
+    var allEntries by remember(browserStateKey) { mutableStateOf<List<SftpEntry>>(emptyList()) }
+    var entries by remember(browserStateKey) { mutableStateOf<List<SftpEntry>>(emptyList()) }
+    var browserStatus by remember(browserStateKey) { mutableStateOf(if (selectedServerId == null) "Select a host" else "SFTP closed") }
+    val localRuntime = remember(browserStateKey) { SftpWorkspaceRuntime() }
     val activeRuntime = runtime ?: localRuntime
-    var lastLoadedPath by remember(browserStateKey, selectedServerId) { mutableStateOf("") }
-    var pathBackStack by remember(browserStateKey, selectedServerId) { mutableStateOf<List<String>>(emptyList()) }
-    var activeOperation by remember(browserStateKey, selectedServerId) { mutableStateOf<String?>(null) }
-    var openPathRequestSerial by remember(browserStateKey, selectedServerId) { mutableIntStateOf(0) }
-    var sortMode by remember(browserStateKey, selectedServerId, defaultSortMode) { mutableStateOf(defaultSortMode) }
-    var sortDescending by remember(browserStateKey, selectedServerId, defaultSortDescending) { mutableStateOf(defaultSortDescending) }
-    var showHiddenFiles by remember(browserStateKey, selectedServerId, showHiddenByDefault) { mutableStateOf(showHiddenByDefault) }
-    var filterQuery by remember(browserStateKey, selectedServerId) { mutableStateOf("") }
-    var hostsExpanded by remember(browserStateKey, selectedServerId) { mutableStateOf(false) }
+    var lastLoadedPath by remember(browserStateKey) { mutableStateOf("") }
+    var pathBackStack by remember(browserStateKey) { mutableStateOf<List<String>>(emptyList()) }
+    var activeOperation by remember(browserStateKey) { mutableStateOf<String?>(null) }
+    var openPathRequestSerial by remember(browserStateKey) { mutableIntStateOf(0) }
+    var sortMode by remember(browserStateKey, defaultSortMode) { mutableStateOf(defaultSortMode) }
+    var sortDescending by remember(browserStateKey, defaultSortDescending) { mutableStateOf(defaultSortDescending) }
+    var showHiddenFiles by remember(browserStateKey, showHiddenByDefault) { mutableStateOf(showHiddenByDefault) }
+    var filterQuery by remember(browserStateKey) { mutableStateOf("") }
+    var hostsExpanded by remember(browserStateKey) { mutableStateOf(false) }
     var pendingUpload by remember { mutableStateOf<PendingSftpUpload?>(null) }
     var pendingDownload by remember { mutableStateOf<PendingSftpDownload?>(null) }
     var pendingHostTransfer by remember { mutableStateOf<PendingSftpHostTransfer?>(null) }
@@ -1392,17 +1407,20 @@ private fun TransferSection(
         client: SftpClient,
         successMessage: String
     ) {
-        runCatching {
+        try {
             allEntries = client.list(currentPath)
             entries = sortedEntries(allEntries)
-        }.onSuccess {
             browserStatus = successMessage
-        }.onFailure { refreshError ->
+        } catch (refreshError: kotlinx.coroutines.CancellationException) {
+            throw refreshError
+        } catch (refreshError: Exception) {
             if (shouldDropSftpClient(refreshError)) {
                 val failedClient = activeRuntime.client
                 activeRuntime.client = null
                 activeRuntime.clientServerId = null
-                runCatching { failedClient?.close() }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    runCatching { failedClient?.close() }
+                }
             }
             browserStatus = SftpBrowserOperationPolicy.refreshFailureStatus(successMessage, refreshError)
         }
@@ -1604,6 +1622,8 @@ private fun TransferSection(
                     input = ByteArrayInputStream(bytes)
                 )
                 refreshCurrentDirectoryAfterOperation(client, "Saved ${edit.entry.name}")
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
             } catch (error: Exception) {
                 dropActiveSftpClientIfNeeded(error)
                 browserStatus = sftpErrorMessage("Upload", error, edit.entry.path)
@@ -1768,8 +1788,14 @@ private fun TransferSection(
                         existing
                     } else {
                         if (existing != null) runCatching { existing.close() }
-                        transport.openSftp(server, credential, privateKeyPassphrase).also {
-                            activeRuntime.client = it
+                        transport.openSftp(server, credential, privateKeyPassphrase).also { opened ->
+                            if (requestSerial != openPathRequestSerial) {
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                                    runCatching { opened.close() }
+                                }
+                                throw kotlinx.coroutines.CancellationException("Superseded SFTP open request.")
+                            }
+                            activeRuntime.client = opened
                             activeRuntime.clientServerId = server.id
                             onSftpConnected(server)
                         }
@@ -1787,11 +1813,22 @@ private fun TransferSection(
                     var loadedPath = requestedPath
                     var lastListError: Throwable? = null
                     val listed = candidates.firstNotNullOfOrNull { candidate ->
-                        runCatching {
+                        try {
                             client.list(candidate).also {
-                                loadedPath = runCatching { client.realpath(candidate) }.getOrDefault(candidate)
+                                loadedPath = try {
+                                    client.realpath(candidate)
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    candidate
+                                }
                             }
-                        }.onFailure { lastListError = it }.getOrNull()
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Throwable) {
+                            lastListError = e
+                            null
+                        }
                     } ?: throw IllegalStateException(
                         "Cannot list '${requestedPath.ifBlank { "." }}' or fallback directories: ${lastListError?.message ?: "no readable directory"}",
                         lastListError
@@ -1800,9 +1837,11 @@ private fun TransferSection(
                 }
 
                 val client = ensureClient(reconnect = false)
-                val (loadedPath, listed) = runCatching {
+                val (loadedPath, listed) = try {
                     listWith(client)
-                }.getOrElse { firstError ->
+                } catch (firstError: kotlinx.coroutines.CancellationException) {
+                    throw firstError
+                } catch (firstError: Throwable) {
                     val lower = (firstError.message ?: firstError::class.java.simpleName).lowercase()
                     if (lower.contains("closed") || lower.contains("eof") || lower.contains("channel")) {
                         clearSelectedClient()
@@ -1849,7 +1888,9 @@ private fun TransferSection(
                 browserStatus = sftpErrorMessage("Open", error, requestedPath)
                 if (failedBeforeConnect) { /* Keep browser open so user can inspect error and retry */ }
             } finally {
-                activeOperation = null
+                if (requestSerial == openPathRequestSerial) {
+                    activeOperation = null
+                }
             }
         }
     }
@@ -1912,6 +1953,8 @@ private fun TransferSection(
                 if (action != "Public Link" && action != "Directory Size" && action != "Remote Space") {
                     refreshCurrentDirectoryAfterOperation(client, "$action complete")
                 }
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
             } catch (error: Exception) {
                 browserStatus = sftpErrorMessage(action, error, entry.path)
                 dropActiveSftpClientIfNeeded(error)
@@ -1957,6 +2000,8 @@ private fun TransferSection(
         val previousClient = activeRuntime.client.takeIf { activeRuntime.clientServerId != server.id }
         clearPendingSftpUi()
         hostsExpanded = false
+        lastLoadedPath = ""
+        filterQuery = ""
         allEntries = emptyList()
         entries = emptyList()
         pathBackStack = emptyList()
@@ -1980,6 +2025,8 @@ private fun TransferSection(
             val previousClient = activeRuntime.client.takeIf { activeRuntime.clientServerId != server.id }
             clearPendingSftpUi()
             hostsExpanded = false
+            lastLoadedPath = ""
+            filterQuery = ""
             allEntries = emptyList()
             entries = emptyList()
             pathBackStack = emptyList()
@@ -2015,14 +2062,18 @@ private fun TransferSection(
         val server = selectedServer ?: return@LaunchedEffect
         val clientServerId = activeRuntime.clientServerId ?: return@LaunchedEffect
         if (!active || activeOperation != null || clientServerId != server.id) return@LaunchedEffect
-        runCatching {
+        try {
             client.realpath(".")
-        }.onFailure { error ->
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
             if (shouldDropSftpClient(error) && activeRuntime.client === client && activeRuntime.clientServerId == clientServerId) {
                 activeRuntime.client = null
                 activeRuntime.clientServerId = null
                 browserStatus = "SFTP connection closed. Reconnect to continue."
-                runCatching { client.close() }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    runCatching { client.close() }
+                }
             }
         }
     }
@@ -2556,30 +2607,32 @@ private fun TransferSection(
             }
         )
     }
-    pendingHostTransferPassphrase?.let { request ->
-        val destination = servers.firstOrNull { it.id == request.destinationServerId }
-        if (destination == null) {
+    LaunchedEffect(pendingHostTransferPassphrase, servers) {
+        val request = pendingHostTransferPassphrase ?: return@LaunchedEffect
+        if (servers.none { it.id == request.destinationServerId }) {
             pendingHostTransferPassphrase = null
             sftpPassphrase = ""
-        } else {
-            SftpPassphraseDialog(
-                passphrase = sftpPassphrase,
-                message = "Enter the passphrase for ${destination.name} to copy ${request.transfer.sourceEntry.name}.",
-                confirmLabel = "Copy",
-                onPassphraseChange = { sftpPassphrase = it },
-                onDismiss = {
-                    pendingHostTransferPassphrase = null
-                    sftpPassphrase = ""
-                    activeOperation = null
-                },
-                onConnect = {
-                    val passphrase = sftpPassphrase
-                    pendingHostTransferPassphrase = null
-                    sftpPassphrase = ""
-                    startHostTransfer(request.transfer, destination, request.destinationDirectory, passphrase)
-                }
-            )
         }
+    }
+    pendingHostTransferPassphrase?.let { request ->
+        val destination = servers.firstOrNull { it.id == request.destinationServerId } ?: return@let
+        SftpPassphraseDialog(
+            passphrase = sftpPassphrase,
+            message = "Enter the passphrase for ${destination.name} to copy ${request.transfer.sourceEntry.name}.",
+            confirmLabel = "Copy",
+            onPassphraseChange = { sftpPassphrase = it },
+            onDismiss = {
+                pendingHostTransferPassphrase = null
+                sftpPassphrase = ""
+                activeOperation = null
+            },
+            onConnect = {
+                val passphrase = sftpPassphrase
+                pendingHostTransferPassphrase = null
+                sftpPassphrase = ""
+                startHostTransfer(request.transfer, destination, request.destinationDirectory, passphrase)
+            }
+        )
     }
 }
 
@@ -4153,10 +4206,19 @@ private fun CredentialsSection(
         val policy = VaultSecretExportPolicy.policyFor(credential, VaultSecretAction.Share)
         loadPayload(credential) { payload ->
             scope.launch {
-                runCatching {
+                try {
                     val shareFile = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         val shareDir = File(context.cacheDir, "vault-shares").apply { mkdirs() }
-                        File(shareDir, policy.fileName).apply { writeText(payload, Charsets.UTF_8) }
+                        shareDir.listFiles()?.forEach { existing ->
+                            if (existing.name != policy.fileName) runCatching { existing.delete() }
+                        }
+                        File(shareDir, policy.fileName).apply {
+                            writeText(payload, Charsets.UTF_8)
+                            setReadable(false, false)
+                            setReadable(true, true)
+                            setWritable(false, false)
+                            setWritable(true, true)
+                        }
                     }
                     val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", shareFile)
                     val share = Intent(Intent.ACTION_SEND).apply {
@@ -4166,7 +4228,9 @@ private fun CredentialsSection(
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
                     context.startActivity(Intent.createChooser(share, "Share ${credential.label}"))
-                }.onFailure { error ->
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    throw error
+                } catch (error: Exception) {
                     payloadError = "Share failed: ${error.message ?: error::class.java.simpleName}"
                 }
             }
@@ -4530,12 +4594,18 @@ private fun AddPrivateKeyCredentialDialog(
     }
     val keyImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.openInputStream(uri)?.use(KeyMaterialInspector::readPrivateKeyText).orEmpty()
-        }.onSuccess { imported ->
-            setPrivateKey(imported)
-        }.onFailure { failure ->
-            error = "Key import failed: ${failure.message ?: failure::class.java.simpleName}"
+        dialogScope.launch {
+            try {
+                val imported = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use(KeyMaterialInspector::readPrivateKeyText)
+                        ?: error("Could not open selected key file.")
+                }
+                setPrivateKey(imported)
+            } catch (failure: kotlinx.coroutines.CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                error = "Key import failed: ${failure.message ?: failure::class.java.simpleName}"
+            }
         }
     }
     AlertDialog(
@@ -4569,13 +4639,14 @@ private fun AddPrivateKeyCredentialDialog(
                     HostAction("Ed25519") {
                         val keyLabel = label.ifBlank { "chronossh" }
                         dialogScope.launch {
-                            runCatching {
-                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                            try {
+                                val pem = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                                     SshKeyGenerator.ed25519(keyLabel).privateKeyPem
                                 }
-                            }.onSuccess { pem ->
                                 setPrivateKey(pem, resetPassphrase = true)
-                            }.onFailure { failure ->
+                            } catch (failure: kotlinx.coroutines.CancellationException) {
+                                throw failure
+                            } catch (failure: Exception) {
                                 error = "Key generation failed: ${failure.message ?: failure::class.java.simpleName}"
                             }
                         }
@@ -4583,13 +4654,14 @@ private fun AddPrivateKeyCredentialDialog(
                     HostAction("RSA") {
                         val keyLabel = label.ifBlank { "chronossh" }
                         dialogScope.launch {
-                            runCatching {
-                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                            try {
+                                val pem = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                                     SshKeyGenerator.rsa(keyLabel).privateKeyPem
                                 }
-                            }.onSuccess { pem ->
                                 setPrivateKey(pem, resetPassphrase = true)
-                            }.onFailure { failure ->
+                            } catch (failure: kotlinx.coroutines.CancellationException) {
+                                throw failure
+                            } catch (failure: Exception) {
                                 error = "Key generation failed: ${failure.message ?: failure::class.java.simpleName}"
                             }
                         }
@@ -4847,8 +4919,12 @@ private fun ReplaceCredentialSecretDialog(
     // For password identities, prefill the existing value so this is a true edit, not a blank re-entry.
     LaunchedEffect(credential.id) {
         if (credential.type == CredentialType.Password && onLoadInitialSecret != null) {
-            runCatching { onLoadInitialSecret() }.onSuccess { existing ->
+            try {
+                val existing = onLoadInitialSecret()
                 if (existing.isNotEmpty() && secret.isEmpty()) secret = existing
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (_: Exception) {
             }
         }
     }
