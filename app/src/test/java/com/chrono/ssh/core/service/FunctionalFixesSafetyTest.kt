@@ -530,4 +530,66 @@ class FunctionalFixesSafetyTest {
             LocalProotRuntime.deleteTreeSafely(tempRoot)
         }
     }
+
+    @Test
+    fun extractTarSupportsHardlinkInsideRootAndRejectsEscapingTarget() {
+        val tempRoot = java.nio.file.Files.createTempDirectory("chrono-tar-hardlink-test").toFile()
+        try {
+            val baos = java.io.ByteArrayOutputStream()
+            fun writeHeader(name: String, type: Char, size: Int, linkName: String = "") {
+                val header = ByteArray(512)
+                val nameBytes = name.toByteArray(Charsets.US_ASCII)
+                System.arraycopy(nameBytes, 0, header, 0, nameBytes.size)
+                System.arraycopy("0000755".toByteArray(Charsets.US_ASCII), 0, header, 100, 7)
+                val sizeStr = String.format(java.util.Locale.US, "%011o", size)
+                System.arraycopy(sizeStr.toByteArray(Charsets.US_ASCII), 0, header, 124, sizeStr.length)
+                header[156] = type.code.toByte()
+                if (linkName.isNotEmpty()) {
+                    val linkBytes = linkName.toByteArray(Charsets.US_ASCII)
+                    System.arraycopy(linkBytes, 0, header, 157, linkBytes.size)
+                }
+                System.arraycopy("ustar".toByteArray(Charsets.US_ASCII), 0, header, 257, 5)
+                baos.write(header)
+            }
+            val content = "busybox-bin".toByteArray(Charsets.US_ASCII)
+            writeHeader("./bin/busybox", '0', content.size)
+            baos.write(content)
+            baos.write(ByteArray((512 - (content.size % 512)) % 512))
+            writeHeader("./bin/sh", '1', 0, "./bin/busybox")
+            baos.write(ByteArray(1024))
+
+            LocalProotRuntime.extractTar(java.io.ByteArrayInputStream(baos.toByteArray()), tempRoot)
+            val linked = java.io.File(tempRoot, "bin/sh")
+            assertTrue(linked.exists())
+            assertEquals("busybox-bin", linked.readText())
+
+            val escaped = runCatching {
+                LocalProotRuntime.resolveHardlinkTarget(tempRoot.canonicalFile, "../etc/passwd")
+            }
+            assertTrue(escaped.isFailure)
+        } finally {
+            LocalProotRuntime.deleteTreeSafely(tempRoot)
+        }
+    }
+
+    @Test
+    fun vncTlsHostKeyNormalizesAndRoundTripsPersistencePolicy() {
+        val logicalHost = com.chrono.ssh.ui.screens.vncTlsHostKey("  VNC.Example.COM. ")
+        assertEquals("vnc-tls:vnc.example.com", logicalHost)
+        val built = com.chrono.ssh.ui.screens.buildVncTlsKnownHost(
+            host = "VNC.Example.COM.",
+            port = 5900,
+            algorithm = "SHA256withRSA",
+            fingerprint = "SHA256:abc123def456",
+            nowEpochMillis = 1234L
+        )
+        val normalized = KnownHostPersistencePolicy.normalizeLoaded(built)
+        assertTrue(normalized != null && normalized.trusted)
+        assertEquals("vnc-tls:vnc.example.com", normalized?.host)
+        assertEquals(5900, normalized?.port)
+        val matched = com.chrono.ssh.ui.screens.findVncTlsKnownHost(listOfNotNull(normalized), logicalHost, 5900)
+        assertEquals(built.fingerprint, matched?.fingerprint)
+        // Must not collide with an SSH known-host lookup on the same plain hostname.
+        assertEquals(null, com.chrono.ssh.ui.screens.findVncTlsKnownHost(listOfNotNull(normalized), "vnc.example.com", 5900))
+    }
 }

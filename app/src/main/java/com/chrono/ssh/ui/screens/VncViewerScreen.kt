@@ -20,9 +20,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -51,6 +53,8 @@ import androidx.compose.ui.unit.sp
 import com.chrono.ssh.core.model.ConnectionEventLevel
 import com.chrono.ssh.core.model.Credential
 import com.chrono.ssh.core.model.CredentialType
+import com.chrono.ssh.core.model.HostKeyTrustState
+import com.chrono.ssh.core.model.KnownHost
 import com.chrono.ssh.core.model.PortForwardRule
 import com.chrono.ssh.core.model.PortForwardType
 import com.chrono.ssh.core.model.ServerProfile
@@ -62,13 +66,24 @@ import com.chrono.ssh.ui.design.CircleIconButton
 import com.chrono.ssh.ui.design.DeckCard
 import com.chrono.ssh.ui.design.DeckColors
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.util.UUID
 import kotlin.math.abs
+
+private data class PendingVncTlsCert(
+    val host: String,
+    val port: Int,
+    val algorithm: String,
+    val fingerprint: String,
+    val changed: Boolean,
+    val decision: CompletableDeferred<Boolean>
+)
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -78,9 +93,12 @@ fun VncViewerScreen(
     sshTransport: SshTransport,
     onBack: () -> Unit,
     onConnectionEvent: (ConnectionEventLevel, String) -> Unit,
-    onLoadCredentialPayload: suspend (Credential) -> String
+    onLoadCredentialPayload: suspend (Credential) -> String,
+    knownHosts: List<KnownHost> = emptyList(),
+    onUpsertKnownHost: (KnownHost) -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
+    val currentKnownHosts by androidx.compose.runtime.rememberUpdatedState(knownHosts)
     val density = LocalDensity.current
     val touchSlop = ViewConfiguration.get(LocalView.current.context).scaledTouchSlop
     var client by remember(server.id) { mutableStateOf<VncClient?>(null) }
@@ -99,6 +117,7 @@ fun VncViewerScreen(
     var dragActive by remember(server.id) { mutableStateOf(false) }
     var downScreenPoint by remember(server.id) { mutableStateOf<Pair<Float, Float>?>(null) }
     var downAtMillis by remember(server.id) { mutableLongStateOf(0L) }
+    var pendingTlsCert by remember(server.id) { mutableStateOf<PendingVncTlsCert?>(null) }
     val credential = server.credentialId?.let { id -> credentials.firstOrNull { it.id == id } }
 
     // Ordered background dispatcher for pointer/key/clipboard writes so we never hit
@@ -148,6 +167,8 @@ fun VncViewerScreen(
     }
 
     fun disconnect(nextStatus: String = "Disconnected") {
+        pendingTlsCert?.decision?.complete(false)
+        pendingTlsCert = null
         connectJob?.cancel()
         connectJob = null
         val toClose = client
@@ -186,6 +207,9 @@ fun VncViewerScreen(
         val job = scope.launch {
             var createdClient: VncClient? = null
             var createdForwardId: String? = null
+            val activeConnectJob = coroutineContext[Job]
+            val logicalHost = vncTlsHostKey(server.host)
+            val logicalPort = server.port
             try {
                 val password = withContext(Dispatchers.IO) { onLoadCredentialPayload(passwordCredential) }
                 val nextClient = VncClient(VncConfig().apply {
@@ -197,6 +221,44 @@ fun VncViewerScreen(
                         8 -> ColorDepth.BPP_8_TRUE
                         16 -> ColorDepth.BPP_16_TRUE
                         else -> ColorDepth.BPP_24_TRUE
+                    }
+                    tlsCertVerifier = { _, _, algorithm, fingerprint ->
+                        val existing = findVncTlsKnownHost(currentKnownHosts, logicalHost, logicalPort)
+                        if (existing != null && existing.trusted && existing.fingerprint == fingerprint) {
+                            true
+                        } else if (activeConnectJob?.isActive == false) {
+                            false
+                        } else {
+                            val decision = CompletableDeferred<Boolean>()
+                            val pending = PendingVncTlsCert(
+                                host = server.host,
+                                port = logicalPort,
+                                algorithm = algorithm,
+                                fingerprint = fingerprint,
+                                changed = existing != null && existing.fingerprint != fingerprint,
+                                decision = decision
+                            )
+                            val completionHandle = activeConnectJob?.invokeOnCompletion {
+                                decision.complete(false)
+                            }
+                            scope.launch {
+                                if (activeConnectJob?.isActive == false) {
+                                    decision.complete(false)
+                                } else {
+                                    pendingTlsCert = pending
+                                }
+                            }
+                            try {
+                                runBlocking { decision.await() }
+                            } finally {
+                                completionHandle?.dispose()
+                                scope.launch {
+                                    if (pendingTlsCert?.decision === decision) {
+                                        pendingTlsCert = null
+                                    }
+                                }
+                            }
+                        }
                     }
                     onScreenUpdate = { bitmap ->
                         scope.launch {
@@ -311,6 +373,8 @@ fun VncViewerScreen(
 
     DisposableEffect(server.id) {
         onDispose {
+            pendingTlsCert?.decision?.complete(false)
+            pendingTlsCert = null
             inputQueue.close()
             connectJob?.cancel()
             val toClose = client
@@ -514,6 +578,122 @@ fun VncViewerScreen(
             }
         }
     }
+
+    pendingTlsCert?.let { pending ->
+        val logicalHost = vncTlsHostKey(pending.host)
+        AlertDialog(
+            onDismissRequest = {
+                if (pendingTlsCert?.decision === pending.decision) pendingTlsCert = null
+                pending.decision.complete(false)
+            },
+            containerColor = DeckColors.SurfaceRaised,
+            titleContentColor = DeckColors.PrimaryText,
+            textContentColor = DeckColors.SecondaryText,
+            title = {
+                Text(
+                    if (pending.changed) "VNC TLS certificate changed" else "Trust VNC TLS certificate?",
+                    color = if (pending.changed) DeckColors.Red else DeckColors.PrimaryText,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        if (pending.changed) {
+                            "The certificate presented by ${pending.host}:${pending.port} does not match the previously trusted certificate. Only continue if you expected this change."
+                        } else {
+                            "The certificate presented by ${pending.host}:${pending.port} is not trusted by the system certificate store."
+                        },
+                        color = DeckColors.SecondaryText,
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        "Algorithm: ${pending.algorithm}",
+                        color = DeckColors.PrimaryText,
+                        fontSize = 12.sp
+                    )
+                    Text(
+                        pending.fingerprint,
+                        color = DeckColors.PrimaryText,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = {
+                        if (pendingTlsCert?.decision === pending.decision) pendingTlsCert = null
+                        pending.decision.complete(true)
+                    }) {
+                        Text("Trust once", color = DeckColors.SecondaryText)
+                    }
+                    TextButton(onClick = {
+                        val existing = findVncTlsKnownHost(currentKnownHosts, logicalHost, pending.port)
+                        onUpsertKnownHost(
+                            buildVncTlsKnownHost(
+                                host = pending.host,
+                                port = pending.port,
+                                algorithm = pending.algorithm,
+                                fingerprint = pending.fingerprint,
+                                existing = existing
+                            )
+                        )
+                        if (pendingTlsCert?.decision === pending.decision) pendingTlsCert = null
+                        pending.decision.complete(true)
+                    }) {
+                        Text("Trust & remember", color = DeckColors.Cyan, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    if (pendingTlsCert?.decision === pending.decision) pendingTlsCert = null
+                    pending.decision.complete(false)
+                }) {
+                    Text("Reject", color = DeckColors.Red)
+                }
+            }
+        )
+    }
+}
+
+internal fun vncTlsHostKey(host: String): String {
+    return "vnc-tls:${host.trim().trimEnd('.').lowercase()}"
+}
+
+internal fun findVncTlsKnownHost(
+    knownHosts: List<KnownHost>,
+    logicalHost: String,
+    port: Int
+): KnownHost? {
+    return knownHosts.firstOrNull {
+        it.host.equals(logicalHost, ignoreCase = true) && it.port == port
+    }
+}
+
+internal fun buildVncTlsKnownHost(
+    host: String,
+    port: Int,
+    algorithm: String,
+    fingerprint: String,
+    existing: KnownHost? = null,
+    nowEpochMillis: Long = System.currentTimeMillis()
+): KnownHost {
+    val logicalHost = vncTlsHostKey(host)
+    val safePort = port.coerceIn(1, 65535)
+    val safeAlgo = "TLS-${algorithm.trim().ifBlank { "X509" }}".take(64)
+    return KnownHost(
+        id = existing?.id ?: "$logicalHost:$safePort",
+        host = logicalHost,
+        port = safePort,
+        algorithm = safeAlgo,
+        fingerprint = fingerprint.trim().take(160),
+        trusted = true,
+        firstSeenEpochMillis = existing?.firstSeenEpochMillis ?: nowEpochMillis,
+        lastSeenEpochMillis = nowEpochMillis,
+        trustState = HostKeyTrustState.Trusted
+    )
 }
 
 internal fun vncBandwidthHint(depth: ColorDepth): String {

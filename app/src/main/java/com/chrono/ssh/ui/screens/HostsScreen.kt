@@ -177,7 +177,9 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class SftpWorkspaceRuntime {
     var client by mutableStateOf<SftpClient?>(null)
@@ -1303,47 +1305,51 @@ private fun TransferSection(
         val id = "sftp-copy-${transfer.sourceServer.id}-${destinationServer.id}-${transfer.sourceEntry.path.hashCode()}-${System.currentTimeMillis()}"
         pendingHostTransfer = null
         hostTransferDestinationPath = ""
+        val opLabel = "Copying ${transfer.sourceEntry.name} to ${destinationServer.name}"
         browserStatus = "Copying ${transfer.sourceEntry.name} to ${destinationServer.name} via this device"
-        activeOperation = "Copying ${transfer.sourceEntry.name} to ${destinationServer.name}"
+        activeOperation = opLabel
         upsertTransfer(id, destinationServer, targetEntry, TransferDirection.Upload, 0f, TransferRecordState.Running, "Copy via this device started")
-        val job = scope.launch {
+        val job = TransferExecutionScope.launch {
             var destinationClient: SftpClient? = null
-            val copyRoot = File(context.cacheDir, "sftp-host-copy-${UUID.randomUUID()}").apply { mkdirs() }
+            val copyRoot = File(context.cacheDir, "sftp-host-copy-${UUID.randomUUID()}")
             var copiedFiles = 0
             try {
+                withContext(Dispatchers.IO) { copyRoot.mkdirs() }
                 destinationClient = transport.openSftp(destinationServer, destinationCredential, destinationPassphrase)
 
                 suspend fun copyFile(source: SftpEntry, destinationPath: String, label: String) {
                     copiedFiles += 1
                     check(copiedFiles <= 400) { "Folder copy is limited to 400 files." } // ponytail: replace with queued sync when folder transfers need bulk jobs.
                     val cacheFile = File(copyRoot, "${copiedFiles}-${SftpPathResolver.leafName(source.name.ifBlank { "file" })}")
-                    cacheFile.outputStream().use { output ->
-                        sourceClient.downloadTo(source.path, source.name, output) { progress ->
-                            upsertTransfer(
-                                id,
-                                destinationServer,
-                                targetEntry,
-                                TransferDirection.Upload,
-                                (progress * 0.5f).coerceIn(0f, 0.49f),
-                                TransferRecordState.Running,
-                                "$label downloading ${(progress * 100).toInt().coerceIn(1, 99)}%"
-                            )
+                    withContext(Dispatchers.IO) {
+                        cacheFile.outputStream().use { output ->
+                            sourceClient.downloadTo(source.path, source.name, output) { progress ->
+                                upsertTransfer(
+                                    id,
+                                    destinationServer,
+                                    targetEntry,
+                                    TransferDirection.Upload,
+                                    (progress * 0.5f).coerceIn(0f, 0.49f),
+                                    TransferRecordState.Running,
+                                    "$label downloading ${(progress * 100).toInt().coerceIn(1, 99)}%"
+                                )
+                            }
                         }
-                    }
-                    cacheFile.inputStream().use { input ->
-                        destinationClient.uploadFrom(source.name, destinationPath, cacheFile.length(), input) { progress ->
-                            upsertTransfer(
-                                id,
-                                destinationServer,
-                                targetEntry,
-                                TransferDirection.Upload,
-                                (0.5f + progress * 0.5f).coerceIn(0.5f, 0.99f),
-                                TransferRecordState.Running,
-                                "$label uploading ${(progress * 100).toInt().coerceIn(1, 99)}%"
-                            )
+                        cacheFile.inputStream().use { input ->
+                            destinationClient.uploadFrom(source.name, destinationPath, cacheFile.length(), input) { progress ->
+                                upsertTransfer(
+                                    id,
+                                    destinationServer,
+                                    targetEntry,
+                                    TransferDirection.Upload,
+                                    (0.5f + progress * 0.5f).coerceIn(0.5f, 0.99f),
+                                    TransferRecordState.Running,
+                                    "$label uploading ${(progress * 100).toInt().coerceIn(1, 99)}%"
+                                )
+                            }
                         }
+                        runCatching { cacheFile.delete() }
                     }
-                    runCatching { cacheFile.delete() }
                 }
 
                 suspend fun copyTree(source: SftpEntry, destinationPath: String, depth: Int = 0) {
@@ -1394,10 +1400,12 @@ private fun TransferSection(
                 dropActiveSftpClientIfNeeded(error)
                 browserStatus = "Copy failed: ${error.message ?: error::class.java.simpleName}"
             } finally {
-                runCatching { destinationClient?.close() }
-                runCatching { copyRoot.deleteRecursively() }
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                    runCatching { destinationClient?.close() }
+                    runCatching { copyRoot.deleteRecursively() }
+                }
                 TransferCancellationRegistry.unregister(id)
-                activeOperation = null
+                if (activeOperation == opLabel) activeOperation = null
             }
         }
         TransferCancellationRegistry.register(id, job)
@@ -1443,25 +1451,28 @@ private fun TransferSection(
             )
             return@rememberLauncherForActivityResult
         }
-        browserStatus = "Downloading ${download.entry.name}"
-        activeOperation = "Downloading ${download.entry.name}"
+        val opLabel = "Downloading ${download.entry.name}"
+        browserStatus = opLabel
+        activeOperation = opLabel
         val id = transferId(download.server, download.entry, TransferDirection.Download)
         upsertTransfer(id, download.server, download.entry, TransferDirection.Download, 0f, TransferRecordState.Running, "Download started")
-        val job = scope.launch {
+        val job = TransferExecutionScope.launch {
             try {
-                context.contentResolver.openOutputStream(uri)?.use { output ->
-                    client.downloadTo(download.entry.path, download.entry.name, output) { progress ->
-                        upsertTransfer(
-                            id,
-                            download.server,
-                            download.entry,
-                            TransferDirection.Download,
-                            progress,
-                            TransferRecordState.Running,
-                            "Downloading ${(progress * 100).toInt().coerceIn(1, 99)}%"
-                        )
-                    }
-                } ?: error("Unable to open selected destination.")
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { output ->
+                        client.downloadTo(download.entry.path, download.entry.name, output) { progress ->
+                            upsertTransfer(
+                                id,
+                                download.server,
+                                download.entry,
+                                TransferDirection.Download,
+                                progress,
+                                TransferRecordState.Running,
+                                "Downloading ${(progress * 100).toInt().coerceIn(1, 99)}%"
+                            )
+                        }
+                    } ?: error("Unable to open selected destination.")
+                }
                 upsertTransfer(id, download.server, download.entry, TransferDirection.Download, 1f, TransferRecordState.Complete, "Download saved")
                 browserStatus = "Saved ${download.entry.name}"
             } catch (_: CancellationException) {
@@ -1474,7 +1485,7 @@ private fun TransferSection(
                 browserStatus = sftpErrorMessage("Download", error, download.entry.path)
             } finally {
                 TransferCancellationRegistry.unregister(id)
-                activeOperation = null
+                if (activeOperation == opLabel) activeOperation = null
             }
         }
         TransferCancellationRegistry.register(id, job)
@@ -1502,14 +1513,13 @@ private fun TransferSection(
         val upload = pendingUpload
         pendingUpload = null
         if (uri == null || upload == null) return@rememberLauncherForActivityResult
-        val displayName = displayNameFor(uri)
-        val remotePath = SftpPathResolver.join(upload.remoteDirectory, displayName)
-        val transferEntry = SftpEntry(displayName, remotePath, false, 0, System.currentTimeMillis())
-        val id = transferId(upload.server, transferEntry, TransferDirection.Upload)
         val client = activeClientFor(upload.server, "uploading")
         if (client == null) {
+            val fallbackName = SftpPathResolver.leafName(uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "upload-${System.currentTimeMillis()}")
+            val remotePath = SftpPathResolver.join(upload.remoteDirectory, fallbackName)
+            val transferEntry = SftpEntry(fallbackName, remotePath, false, 0, System.currentTimeMillis())
             upsertTransfer(
-                id,
+                transferId(upload.server, transferEntry, TransferDirection.Upload),
                 upload.server,
                 transferEntry,
                 TransferDirection.Upload,
@@ -1519,25 +1529,40 @@ private fun TransferSection(
             )
             return@rememberLauncherForActivityResult
         }
-        browserStatus = "Uploading $displayName"
-        activeOperation = "Uploading $displayName"
-        upsertTransfer(id, upload.server, transferEntry, TransferDirection.Upload, 0f, TransferRecordState.Running, "Upload started")
-        val job = scope.launch {
+        val placeholderName = SftpPathResolver.leafName(uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "upload")
+        val placeholderEntry = SftpEntry(placeholderName, SftpPathResolver.join(upload.remoteDirectory, placeholderName), false, 0, System.currentTimeMillis())
+        val id = transferId(upload.server, placeholderEntry, TransferDirection.Upload)
+        val opLabel = "Uploading $placeholderName"
+        browserStatus = opLabel
+        activeOperation = opLabel
+        val job = TransferExecutionScope.launch {
+            var displayName = placeholderName
+            var remotePath = placeholderEntry.path
+            var transferEntry = placeholderEntry
             try {
-                val totalBytes = sizeFor(uri)
-                val handle = context.contentResolver.openInputStream(uri)?.use { input ->
-                    client.uploadFrom(displayName, remotePath, totalBytes, input) { progress ->
-                        upsertTransfer(
-                            id,
-                            upload.server,
-                            transferEntry,
-                            TransferDirection.Upload,
-                            progress,
-                            TransferRecordState.Running,
-                            "Uploading ${(progress * 100).toInt().coerceIn(1, 99)}%"
-                        )
-                    }
-                } ?: error("Unable to open selected file.")
+                val (resolvedName, totalBytes) = withContext(Dispatchers.IO) {
+                    displayNameFor(uri) to sizeFor(uri)
+                }
+                displayName = resolvedName
+                remotePath = SftpPathResolver.join(upload.remoteDirectory, displayName)
+                transferEntry = SftpEntry(displayName, remotePath, false, 0, System.currentTimeMillis())
+                browserStatus = "Uploading $displayName"
+                upsertTransfer(id, upload.server, transferEntry, TransferDirection.Upload, 0f, TransferRecordState.Running, "Upload started")
+                val handle = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        client.uploadFrom(displayName, remotePath, totalBytes, input) { progress ->
+                            upsertTransfer(
+                                id,
+                                upload.server,
+                                transferEntry,
+                                TransferDirection.Upload,
+                                progress,
+                                TransferRecordState.Running,
+                                "Uploading ${(progress * 100).toInt().coerceIn(1, 99)}%"
+                            )
+                        }
+                    } ?: error("Unable to open selected file.")
+                }
                 upsertTransfer(id, upload.server, transferEntry, TransferDirection.Upload, handle.progress, TransferRecordState.Complete, "Upload complete")
                 refreshCurrentDirectoryAfterOperation(client, "Upload complete: $displayName")
             } catch (_: CancellationException) {
@@ -1550,7 +1575,7 @@ private fun TransferSection(
                 browserStatus = sftpErrorMessage("Upload", error, remotePath)
             } finally {
                 TransferCancellationRegistry.unregister(id)
-                activeOperation = null
+                if (activeOperation == opLabel) activeOperation = null
             }
         }
         TransferCancellationRegistry.register(id, job)
@@ -1639,27 +1664,30 @@ private fun TransferSection(
         if (uri == null || download == null) return@rememberLauncherForActivityResult
         val entry = scpEntry(download.remotePath, download.localDisplayName)
         val id = scpTransferId(download.server, download.remotePath, TransferDirection.Download)
-        browserStatus = "SCP downloading ${entry.name}"
-        activeOperation = "SCP downloading ${entry.name}"
+        val opLabel = "SCP downloading ${entry.name}"
+        browserStatus = opLabel
+        activeOperation = opLabel
         upsertTransfer(id, download.server, entry, TransferDirection.Download, 0f, TransferRecordState.Running, "SCP download started")
-        val job = scope.launch {
+        val job = TransferExecutionScope.launch {
             var client: ScpClient? = null
             try {
                 val opened = transport.openScp(download.server, credentialFor(download.server))
                 client = opened
-                context.contentResolver.openOutputStream(uri)?.use { output ->
-                    opened.downloadTo(download.remotePath, entry.name, output) { progress ->
-                        upsertTransfer(
-                            id,
-                            download.server,
-                            entry,
-                            TransferDirection.Download,
-                            progress,
-                            TransferRecordState.Running,
-                            "SCP downloading ${(progress * 100).toInt().coerceIn(1, 99)}%"
-                        )
-                    }
-                } ?: error("Unable to open selected destination.")
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { output ->
+                        opened.downloadTo(download.remotePath, entry.name, output) { progress ->
+                            upsertTransfer(
+                                id,
+                                download.server,
+                                entry,
+                                TransferDirection.Download,
+                                progress,
+                                TransferRecordState.Running,
+                                "SCP downloading ${(progress * 100).toInt().coerceIn(1, 99)}%"
+                            )
+                        }
+                    } ?: error("Unable to open selected destination.")
+                }
                 upsertTransfer(id, download.server, entry, TransferDirection.Download, 1f, TransferRecordState.Complete, "SCP download saved")
                 browserStatus = "SCP saved ${entry.name}"
             } catch (_: CancellationException) {
@@ -1671,9 +1699,11 @@ private fun TransferSection(
                 upsertTransfer(id, download.server, entry, TransferDirection.Download, 0f, TransferRecordState.Failed, status)
                 browserStatus = status
             } finally {
-                runCatching { client?.close() }
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                    runCatching { client?.close() }
+                }
                 TransferCancellationRegistry.unregister(id)
-                activeOperation = null
+                if (activeOperation == opLabel) activeOperation = null
             }
         }
         TransferCancellationRegistry.register(id, job)
@@ -1683,31 +1713,41 @@ private fun TransferSection(
         val upload = pendingScpUpload
         pendingScpUpload = null
         if (uri == null || upload == null) return@rememberLauncherForActivityResult
-        val displayName = displayNameFor(uri)
-        val entry = scpEntry(upload.remotePath, displayName)
+        val placeholderName = SftpPathResolver.leafName(uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "upload")
+        val placeholderEntry = scpEntry(upload.remotePath, placeholderName)
         val id = scpTransferId(upload.server, upload.remotePath, TransferDirection.Upload)
-        browserStatus = "SCP uploading $displayName"
-        activeOperation = "SCP uploading $displayName"
-        upsertTransfer(id, upload.server, entry, TransferDirection.Upload, 0f, TransferRecordState.Running, "SCP upload started")
-        val job = scope.launch {
+        val opLabel = "SCP uploading $placeholderName"
+        browserStatus = opLabel
+        activeOperation = opLabel
+        val job = TransferExecutionScope.launch {
             var client: ScpClient? = null
+            var displayName = placeholderName
+            var entry = placeholderEntry
             try {
+                val (resolvedName, totalBytes) = withContext(Dispatchers.IO) {
+                    displayNameFor(uri) to sizeFor(uri)
+                }
+                displayName = resolvedName
+                entry = scpEntry(upload.remotePath, displayName)
+                browserStatus = "SCP uploading $displayName"
+                upsertTransfer(id, upload.server, entry, TransferDirection.Upload, 0f, TransferRecordState.Running, "SCP upload started")
                 val opened = transport.openScp(upload.server, credentialFor(upload.server))
                 client = opened
-                val totalBytes = sizeFor(uri)
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    opened.uploadFrom(displayName, upload.remotePath, totalBytes, input) { progress ->
-                        upsertTransfer(
-                            id,
-                            upload.server,
-                            entry,
-                            TransferDirection.Upload,
-                            progress,
-                            TransferRecordState.Running,
-                            "SCP uploading ${(progress * 100).toInt().coerceIn(1, 99)}%"
-                        )
-                    }
-                } ?: error("Unable to open selected file.")
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        opened.uploadFrom(displayName, upload.remotePath, totalBytes, input) { progress ->
+                            upsertTransfer(
+                                id,
+                                upload.server,
+                                entry,
+                                TransferDirection.Upload,
+                                progress,
+                                TransferRecordState.Running,
+                                "SCP uploading ${(progress * 100).toInt().coerceIn(1, 99)}%"
+                            )
+                        }
+                    } ?: error("Unable to open selected file.")
+                }
                 upsertTransfer(id, upload.server, entry, TransferDirection.Upload, 1f, TransferRecordState.Complete, "SCP upload complete")
                 browserStatus = "SCP uploaded $displayName"
             } catch (_: CancellationException) {
@@ -1719,9 +1759,11 @@ private fun TransferSection(
                 upsertTransfer(id, upload.server, entry, TransferDirection.Upload, 0f, TransferRecordState.Failed, status)
                 browserStatus = status
             } finally {
-                runCatching { client?.close() }
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                    runCatching { client?.close() }
+                }
                 TransferCancellationRegistry.unregister(id)
-                activeOperation = null
+                if (activeOperation == opLabel) activeOperation = null
             }
         }
         TransferCancellationRegistry.register(id, job)
@@ -6477,6 +6519,10 @@ private fun VaultHostVisual(osName: String, modifier: Modifier = Modifier) {
         GenericHostMark(modifier)
     }
 }
+
+private val TransferExecutionScope = kotlinx.coroutines.CoroutineScope(
+    kotlinx.coroutines.SupervisorJob() + Dispatchers.Main.immediate
+)
 
 internal fun vaultHostUsesOsLogo(osName: String): Boolean = osLogoDrawableOrNull(osName) != null
 

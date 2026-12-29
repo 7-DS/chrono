@@ -2200,6 +2200,10 @@ class ChronoSSHRepository(private val context: Context) {
     }
 
     fun upsertTransfer(record: TransferRecord) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { upsertTransfer(record) }
+            return
+        }
         val normalized = TransferPersistencePolicy.normalizePersisted(record) ?: return
         val index = transfers.indexOfFirst { it.id == normalized.id }
         val stored = if (index >= 0) {

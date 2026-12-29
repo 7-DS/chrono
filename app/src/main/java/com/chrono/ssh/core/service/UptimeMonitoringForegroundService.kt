@@ -42,12 +42,17 @@ class UptimeMonitoringForegroundService : Service() {
             }
         }.isSuccess
         if (!started) {
+            startedForeground = false
+            pendingStop = false
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        startedForeground = true
         lastStartId = startId
         val enabled = intent?.getBooleanExtra(ExtraEnabled, true) ?: true
-        if (!enabled) {
+        if (!enabled || pendingStop) {
+            startedForeground = false
+            pendingStop = false
             stopSelfResult(startId)
             return START_NOT_STICKY
         }
@@ -71,6 +76,8 @@ class UptimeMonitoringForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        startedForeground = false
+        pendingStop = false
         monitorJob?.cancel()
         serviceJob.cancel()
         super.onDestroy()
@@ -143,15 +150,21 @@ class UptimeMonitoringForegroundService : Service() {
         private const val NotificationRequestCode = 42
         private const val ExtraEnabled = "enabled"
         @Volatile private var lastStartId: Int = 0
+        @Volatile private var startedForeground: Boolean = false
+        @Volatile private var pendingStop: Boolean = false
 
         fun setRunning(context: Context, running: Boolean) {
             val intent = Intent(context, UptimeMonitoringForegroundService::class.java)
                 .putExtra(ExtraEnabled, running)
             runCatching {
                 if (running) {
+                    pendingStop = false
                     ContextCompat.startForegroundService(context, intent)
                 } else {
-                    context.stopService(intent)
+                    pendingStop = true
+                    if (startedForeground) {
+                        context.stopService(intent)
+                    }
                 }
             }
         }

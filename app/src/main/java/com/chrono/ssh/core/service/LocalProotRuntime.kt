@@ -327,6 +327,22 @@ object LocalProotRuntime {
                         output.mkdirs()
                     }
                 }
+                '1' -> {
+                    val output = safeOutputFile(canonicalRoot, path)
+                    val source = resolveHardlinkTarget(canonicalRoot, linkTarget)
+                    output.parentFile?.mkdirs()
+                    if (output.exists()) output.delete()
+                    val linked = source.isFile && runCatching { Os.link(source.absolutePath, output.absolutePath) }.isSuccess
+                    if (!linked && source.isFile) {
+                        val copySize = source.length()
+                        require(copySize >= 0L && copySize <= MaxExtractedBytes - totalBytes) {
+                            "Tar archive exceeds maximum extracted size."
+                        }
+                        totalBytes += copySize
+                        source.copyTo(output, overwrite = true)
+                        output.setWritable(true, true)
+                    }
+                }
                 '2' -> {
                     val output = safeOutputFile(canonicalRoot, path)
                     validateSymlinkTarget(canonicalRoot, output, linkTarget)
@@ -426,6 +442,20 @@ object LocalProotRuntime {
         require(resolved.path == canonicalRoot.path || resolved.path.startsWith(rootPrefix)) {
             "Symlink target escapes extraction root: $linkTarget"
         }
+    }
+
+    internal fun resolveHardlinkTarget(canonicalRoot: File, linkTarget: String): File {
+        require(linkTarget.isNotBlank()) { "Empty hardlink target" }
+        val normalized = linkTarget.removePrefix("./").trimStart('/')
+        require(normalized.isNotBlank() && normalized.split('/').none { it == ".." }) {
+            "Unsafe hardlink target: $linkTarget"
+        }
+        val resolved = File(canonicalRoot, normalized).canonicalFile
+        val rootPrefix = canonicalRoot.path.trimEnd(File.separatorChar) + File.separator
+        require(resolved.path.startsWith(rootPrefix)) {
+            "Hardlink target escapes extraction root: $linkTarget"
+        }
+        return resolved
     }
 
     private fun String.safeRootfsName(): String =

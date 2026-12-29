@@ -39,11 +39,22 @@ class TerminalSessionForegroundService : Service() {
         }.isSuccess
         lastStartId = startId
         lastNonTerminalConnectionCount = nonTerminalConnectionCount?.coerceAtLeast(0) ?: 0
-        if (!started || connectionCount <= 0) {
+        if (started) {
+            startedForeground = true
+        }
+        if (!started || pendingStop || connectionCount <= 0) {
+            startedForeground = false
+            pendingStop = false
             stopSelf(startId)
             return START_NOT_STICKY
         }
         return serviceRestartMode(connectionCount)
+    }
+
+    override fun onDestroy() {
+        startedForeground = false
+        pendingStop = false
+        super.onDestroy()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -105,6 +116,8 @@ class TerminalSessionForegroundService : Service() {
         private const val ExtraNonTerminalConnectionCount = "non_terminal_connection_count"
         @Volatile private var lastStartId: Int = 0
         @Volatile private var lastNonTerminalConnectionCount: Int = 0
+        @Volatile private var startedForeground: Boolean = false
+        @Volatile private var pendingStop: Boolean = false
 
         fun setRunning(
             context: Context,
@@ -117,10 +130,14 @@ class TerminalSessionForegroundService : Service() {
                 .putExtra(ExtraNonTerminalConnectionCount, nonTerminalConnectionCount.coerceAtLeast(0))
             runCatching {
                 if (running) {
+                    pendingStop = false
                     ContextCompat.startForegroundService(context, intent)
                 } else {
                     lastNonTerminalConnectionCount = 0
-                    context.stopService(intent)
+                    pendingStop = true
+                    if (startedForeground) {
+                        context.stopService(intent)
+                    }
                 }
             }
         }

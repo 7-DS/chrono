@@ -1754,7 +1754,9 @@ fun ChronoSSHApp(
                                     sshTransport = repository.sshTransport,
                                     onBack = { vncViewerFor = null },
                                     onConnectionEvent = { level, message -> repository.appendEvent(server.id, level, message) },
-                                    onLoadCredentialPayload = { credential -> repository.loadCredentialPayload(credential) }
+                                    onLoadCredentialPayload = { credential -> repository.loadCredentialPayload(credential) },
+                                    knownHosts = repository.knownHosts,
+                                    onUpsertKnownHost = repository::upsertKnownHost
                                 )
                             }
                         }

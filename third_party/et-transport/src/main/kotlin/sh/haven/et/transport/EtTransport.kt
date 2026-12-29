@@ -17,6 +17,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "EtTransport"
+private const val STEADY_STATE_READ_TIMEOUT_MS = 20_000
+private const val MAX_MISSED_KEEP_ALIVES = 2
 
 /**
  * Pure Kotlin ET client transport.
@@ -149,12 +151,26 @@ class EtTransport(
                 writer = w
                 reader = r
 
-                // Clear handshake timeout for steady-state (keepalives handle liveness)
-                s.soTimeout = 0
+                // Use a bounded read timeout in steady state so half-open TCP connections
+                // trigger keepalive probes and eventually fail instead of hanging forever.
+                s.soTimeout = STEADY_STATE_READ_TIMEOUT_MS
+                var missedKeepAlives = 0
 
                 // Phase 4: Steady-state read loop
                 while (!closed.get()) {
-                    val (pktEncrypted, header, payload) = EtProtocol.readDataPacket(input)
+                    val packet = try {
+                        EtProtocol.readDataPacket(input)
+                    } catch (_: java.net.SocketTimeoutException) {
+                        if (closed.get()) break
+                        missedKeepAlives += 1
+                        if (missedKeepAlives > MAX_MISSED_KEEP_ALIVES) {
+                            throw java.io.IOException("ET connection timed out waiting for keepalive")
+                        }
+                        sendEncryptedPacket(output, EtProtocol.HEADER_KEEP_ALIVE, ByteArray(0))
+                        continue
+                    }
+                    missedKeepAlives = 0
+                    val (pktEncrypted, header, payload) = packet
                     if (!pktEncrypted) {
                         throw Exception("ET server sent unencrypted data packet (header=${header.toInt() and 0xFF})")
                     }

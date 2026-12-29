@@ -200,13 +200,43 @@ object Handshaker {
         allowAnonCiphers: Boolean,
     ) {
         Log.d(TAG, "Upgrading socket to TLS (allowAnonCiphers=$allowAnonCiphers)")
-        val ctx = SSLContext.getInstance("TLS")
-        val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        val defaultTrustManager = run {
+            val tmf = javax.net.ssl.TrustManagerFactory.getInstance(
+                javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm()
+            )
+            tmf.init(null as java.security.KeyStore?)
+            tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
+        }
+        var capturedLeaf: X509Certificate? = null
+        var systemCaTrusted = false
+        val verifierManager = arrayOf<TrustManager>(object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                throw java.security.cert.CertificateException("Client certificates are not supported")
+            }
+
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                if (chain.isNullOrEmpty()) {
+                    throw java.security.cert.CertificateException("Server presented no TLS certificate")
+                }
+                val leaf = chain[0]
+                capturedLeaf = leaf
+                if (defaultTrustManager != null) {
+                    try {
+                        defaultTrustManager.checkServerTrusted(chain, authType)
+                        systemCaTrusted = true
+                        return
+                    } catch (_: java.security.cert.CertificateException) {
+                        systemCaTrusted = false
+                    }
+                }
+                // Defer self-signed / private-CA check to TOFU callback after inspecting leaf fingerprint.
+            }
+
+            override fun getAcceptedIssuers(): Array<X509Certificate> =
+                defaultTrustManager?.acceptedIssuers ?: emptyArray()
         })
-        ctx.init(null, trustAll, java.security.SecureRandom())
+        val ctx = SSLContext.getInstance("TLS")
+        ctx.init(null, verifierManager, java.security.SecureRandom())
 
         val factory: SSLSocketFactory = ctx.socketFactory
         val sslSocket = factory.createSocket(socket, host, socket.port, true) as SSLSocket
@@ -228,12 +258,40 @@ object Handshaker {
         }
 
         sslSocket.startHandshake()
-        Log.d(TAG, "TLS handshake complete: ${sslSocket.session.protocol} ${sslSocket.session.cipherSuite}")
+        val cipherSuite = sslSocket.session.cipherSuite.orEmpty()
+        val isAnonNegotiated = cipherSuite.contains("anon", ignoreCase = true)
+        if (!isAnonNegotiated) {
+            val hostnameOk = runCatching {
+                javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier().verify(host, sslSocket.session)
+            }.getOrDefault(false)
+            if (!systemCaTrusted || !hostnameOk) {
+                val leaf = capturedLeaf
+                    ?: (sslSocket.session.peerCertificates.firstOrNull() as? X509Certificate)
+                    ?: run {
+                        runCatching { sslSocket.close() }
+                        throw HandshakingFailedException("VNC TLS peer did not present an X.509 certificate.")
+                    }
+                val fingerprint = vncCertSha256Fingerprint(leaf)
+                val algorithm = leaf.sigAlgName?.ifBlank { "X509" } ?: "X509"
+                val approved = session.config.tlsCertVerifier?.invoke(host, socket.port, algorithm, fingerprint) == true
+                if (!approved) {
+                    runCatching { sslSocket.close() }
+                    throw HandshakingFailedException("VNC TLS certificate not trusted ($fingerprint).")
+                }
+            }
+        }
+        Log.d(TAG, "TLS handshake complete: ${sslSocket.session.protocol} $cipherSuite")
 
         // Update socket reference so kill() closes the SSLSocket directly.
         session.socket = sslSocket
         session.inputStream = BufferedInputStream(sslSocket.inputStream)
         session.outputStream = sslSocket.outputStream
+    }
+
+    private fun vncCertSha256Fingerprint(cert: X509Certificate): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(cert.encoded)
+        val b64 = android.util.Base64.encodeToString(digest, android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING)
+        return "SHA256:$b64"
     }
 
     private fun authenticatePlain(session: VncSession) {

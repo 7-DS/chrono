@@ -30,6 +30,12 @@ class VncConfig {
      * confirmation.
      */
     var onBandwidthSuggestion: ((ColorDepth) -> Unit)? = null
+    /**
+     * Optional verifier invoked during VeNCrypt TLS upgrades when a server presents
+     * a self-signed or hostname-mismatched certificate. Return true to accept
+     * (after TOFU match or user approval) or false to reject the handshake.
+     */
+    var tlsCertVerifier: ((host: String, port: Int, algorithm: String, sha256Fingerprint: String) -> Boolean)? = null
     var shared: Boolean = true
     var targetFps: Int = 30
     var colorDepth: ColorDepth = ColorDepth.BPP_24_TRUE

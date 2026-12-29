@@ -474,6 +474,10 @@ fun TerminalScreen(
         return
     }
     val credential = selectedServer.credentialId?.let { id -> credentials.firstOrNull { it.id == id } }
+    val latestSelectedServer by androidx.compose.runtime.rememberUpdatedState(selectedServer)
+    val latestOnConnectionEvent by androidx.compose.runtime.rememberUpdatedState(onConnectionEvent)
+    val latestOnTerminalSessionChanged by androidx.compose.runtime.rememberUpdatedState(onTerminalSessionChanged)
+    var reviewHostKeyGeneration by remember(workspaceKey) { mutableIntStateOf(0) }
     val knownHost = knownHosts.firstOrNull { it.host == selectedServer.host && it.port == selectedServer.port }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -601,18 +605,19 @@ fun TerminalScreen(
         restored.setTerminalCloseHandler {
             scope.launch {
                 if (workspace.session === restored) {
+                    val serverSnapshot = latestSelectedServer
                     resetTerminalTransientState()
                     workspace.detachEngineIfInitialized()
                     workspace.session = null
                     workspace.status = "Closed"
                     workspace.lastAction = "Remote shell closed"
                     TerminalSessionRegistry.detach(workspaceKey, restored)
-                    onConnectionEvent(selectedServer, ConnectionEventLevel.Warning, workspace.lastAction)
-                    onTerminalSessionChanged(
+                    latestOnConnectionEvent(serverSnapshot, ConnectionEventLevel.Warning, workspace.lastAction)
+                    latestOnTerminalSessionChanged(
                         TerminalSessionRecord(
                             id = restored.id,
-                            serverId = selectedServer.id,
-                            title = selectedServer.name,
+                            serverId = serverSnapshot.id,
+                            title = serverSnapshot.name,
                             status = ServerStatus.Offline,
                             startedAtEpochMillis = workspace.startedAtEpochMillis,
                             lastActiveEpochMillis = System.currentTimeMillis(),
@@ -873,18 +878,19 @@ fun TerminalScreen(
                 nextSession.setTerminalCloseHandler {
                     TerminalLifecycleScope.launch {
                         if (workspace.session === nextSession) {
+                            val serverSnapshot = latestSelectedServer
                             resetTerminalTransientState()
                             workspace.detachEngineIfInitialized()
                             workspace.session = null
                             workspace.status = "Closed"
                             workspace.lastAction = if (localShell) "Local shell closed" else "Remote shell closed"
                             TerminalSessionRegistry.detach(workspaceKey, nextSession)
-                            onConnectionEvent(selectedServer, ConnectionEventLevel.Warning, workspace.lastAction)
-                            onTerminalSessionChanged(
+                            latestOnConnectionEvent(serverSnapshot, ConnectionEventLevel.Warning, workspace.lastAction)
+                            latestOnTerminalSessionChanged(
                                 TerminalSessionRecord(
                                     id = nextSession.id,
-                                    serverId = selectedServer.id,
-                                    title = selectedServer.name,
+                                    serverId = serverSnapshot.id,
+                                    title = serverSnapshot.name,
                                     status = ServerStatus.Offline,
                                     startedAtEpochMillis = workspace.startedAtEpochMillis,
                                     lastActiveEpochMillis = System.currentTimeMillis(),
@@ -893,11 +899,11 @@ fun TerminalScreen(
                                     tmuxWindowIndex = workspace.tmuxRestorableWindowIndex
                                 )
                             )
-                            val maxReconnects = selectedServer.reconnectPolicy.maxAttempts.coerceIn(0, 10)
-                            if (selectedServer.reconnectPolicy.autoReconnect && maxReconnects > 0) {
+                            val maxReconnects = serverSnapshot.reconnectPolicy.maxAttempts.coerceIn(0, 10)
+                            if (serverSnapshot.reconnectPolicy.autoReconnect && maxReconnects > 0) {
                                 workspace.status = "Reconnecting"
                                 workspace.lastAction = "Reconnecting 1/$maxReconnects"
-                                onConnectionEvent(selectedServer, ConnectionEventLevel.Info, "Terminal auto-reconnect 1/$maxReconnects.")
+                                latestOnConnectionEvent(serverSnapshot, ConnectionEventLevel.Info, "Terminal auto-reconnect 1/$maxReconnects.")
                                 delay(terminalReconnectDelayMillis(1))
                                 if (workspace.isCurrentConnectGeneration(connectGeneration) && workspace.session == null) {
                                     connectShell(HostKeyDecision.TrustAndRemember, reconnectAttempt = 1)
@@ -993,22 +999,26 @@ fun TerminalScreen(
     )
 
     fun reviewHostKey() {
-        if (selectedServer.protocol == ConnectionProtocol.LocalProot) {
+        val generation = ++reviewHostKeyGeneration
+        val serverSnapshot = selectedServer
+        if (serverSnapshot.protocol == ConnectionProtocol.LocalProot) {
             connectShell(HostKeyDecision.TrustAndRemember)
             return
         }
         workspace.status = "Review host key"
-        onConnectionEvent(selectedServer, ConnectionEventLevel.Info, "Terminal host-key review requested for ${selectedServer.host}:${selectedServer.port}.")
+        onConnectionEvent(serverSnapshot, ConnectionEventLevel.Info, "Terminal host-key review requested for ${serverSnapshot.host}:${serverSnapshot.port}.")
         scope.launch {
             try {
-                val trustedHost = onTrustHost(selectedServer)
+                val trustedHost = onTrustHost(serverSnapshot)
+                if (generation != reviewHostKeyGeneration) return@launch
                 if (trustedHost?.trusted == true) {
                     workspace.pendingHostKey = null
                     workspace.lastAction = "Host key trusted"
                     connectShell(HostKeyDecision.TrustAndRemember)
                     return@launch
                 }
-                val reviewedHost = trustedHost ?: transport.verifyHost(selectedServer)
+                val reviewedHost = trustedHost ?: transport.verifyHost(serverSnapshot)
+                if (generation != reviewHostKeyGeneration) return@launch
                 workspace.pendingHostKey = reviewedHost.let { host ->
                     HostKeyPrompt(
                         host = host.host,
@@ -1021,16 +1031,17 @@ fun TerminalScreen(
                 }
                 workspace.lastAction = "Host key review required"
                 onConnectionEvent(
-                    selectedServer,
+                    serverSnapshot,
                     if (workspace.pendingHostKey?.fingerprint?.startsWith("SHA256:") == true) ConnectionEventLevel.Warning else ConnectionEventLevel.Error,
                     "Host-key review result: ${workspace.pendingHostKey?.algorithm ?: "unknown"} ${workspace.pendingHostKey?.fingerprint ?: "unavailable"} [${workspace.pendingHostKey?.state ?: "Unknown"}]."
                 )
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
+                if (generation != reviewHostKeyGeneration) return@launch
                 workspace.status = "Failed"
                 workspace.lastAction = terminalUserFacingError(error)
                 onConnectionEvent(
-                    selectedServer,
+                    serverSnapshot,
                     ConnectionEventLevel.Error,
                     "Terminal host-key review failed: ${workspace.lastAction}"
                 )
@@ -1381,7 +1392,19 @@ fun TerminalScreen(
             }
         }
         if (workspace.session != null && searchOpen) {
-            val searchOffsets = workspace.engine.searchTranscript(searchQuery)
+            val searchOffsets by androidx.compose.runtime.produceState(
+                initialValue = emptyList<Int>(),
+                key1 = workspace.engine,
+                key2 = searchQuery
+            ) {
+                value = if (searchQuery.isEmpty()) {
+                    emptyList()
+                } else {
+                    withContext(Dispatchers.Default) {
+                        workspace.engine.searchTranscript(searchQuery)
+                    }
+                }
+            }
             TerminalSearchRow(
                 query = searchQuery,
                 status = terminalSearchStatus(searchQuery, searchOffsets, searchSelection),

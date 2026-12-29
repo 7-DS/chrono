@@ -247,11 +247,27 @@ fun HostEditorScreen(
     var osPickerOpen by remember(server?.id) { mutableStateOf(false) }
     var advancedSshOpen by remember(server?.id) { mutableStateOf(false) }
     var deleteSectionOpen by remember(server?.id) { mutableStateOf(false) }
-    val pastedKeyInfo = remember(credentialType, credentialSecret) {
-        if (credentialType == CredentialType.PrivateKey && credentialSecret.isNotBlank()) {
-            KeyMaterialInspector.inspectPrivateKey(credentialSecret)
+    val pastedKeyInfo by androidx.compose.runtime.produceState<com.chrono.ssh.core.service.KeyMaterialInfo?>(
+        initialValue = null,
+        key1 = credentialType,
+        key2 = credentialSecret
+    ) {
+        value = if (credentialType == CredentialType.PrivateKey && credentialSecret.isNotBlank()) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                KeyMaterialInspector.inspectPrivateKey(credentialSecret)
+            }
         } else {
             null
+        }
+    }
+    LaunchedEffect(pastedKeyInfo, credentialType, credentialSecret, credentialPassphrase) {
+        val info = pastedKeyInfo ?: return@LaunchedEffect
+        if (credentialType != CredentialType.PrivateKey || credentialSecret.isBlank()) return@LaunchedEffect
+        keyImportSummary = if (info.valid) "${info.summary} (${info.fingerprint})" else info.summary
+        if (info.encrypted && credentialPassphrase.isBlank()) {
+            error = "Encrypted key detected. Enter its passphrase before connecting."
+        } else if (error?.contains("Encrypted key", ignoreCase = true) == true) {
+            error = null
         }
     }
     val jumpCandidates = remember(server?.id, servers) {
@@ -343,9 +359,42 @@ fun HostEditorScreen(
         val persisted = runCatching {
             context.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }.isSuccess
-        customLogoUri = uri.toString()
-        if (!persisted) {
-            error = "Selected logo may not persist after app restart (provider did not grant persistent permission)."
+        if (persisted) {
+            customLogoUri = uri.toString()
+        } else {
+            scope.launch {
+                try {
+                    val savedUri = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        val maxBytes = 5 * 1024 * 1024
+                        val logosDir = java.io.File(context.filesDir, "logos").apply { mkdirs() }
+                        val destFile = java.io.File(logosDir, "host-logo-${java.util.UUID.randomUUID()}.img")
+                        val copied = context.contentResolver.openInputStream(uri)?.use { input ->
+                            destFile.outputStream().use { output ->
+                                val buf = ByteArray(16 * 1024)
+                                var total = 0L
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    total += n
+                                    if (total > maxBytes) error("Logo image exceeds 5 MB limit.")
+                                    output.write(buf, 0, n)
+                                }
+                                total
+                            }
+                        } ?: error("Could not read selected logo image.")
+                        if (copied <= 0L) {
+                            destFile.delete()
+                            error("Selected logo image is empty.")
+                        }
+                        android.net.Uri.fromFile(destFile).toString()
+                    }
+                    customLogoUri = savedUri
+                } catch (failure: kotlinx.coroutines.CancellationException) {
+                    throw failure
+                } catch (failure: Exception) {
+                    error = "Logo import failed: ${failure.message ?: failure::class.java.simpleName}"
+                }
+            }
         }
     }
     val rcloneConfigImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -768,15 +817,6 @@ fun HostEditorScreen(
                 credentialSecret = nextSecret
                 if (nextSecret.isNotBlank()) {
                     selectedCredentialId = null
-                    if (credentialType == CredentialType.PrivateKey) {
-                        val info = KeyMaterialInspector.inspectPrivateKey(nextSecret)
-                        keyImportSummary = if (info.valid) "${info.summary} (${info.fingerprint})" else info.summary
-                        if (info.encrypted && credentialPassphrase.isBlank()) {
-                            error = "Encrypted key detected. Enter its passphrase before connecting."
-                        } else if (error?.contains("Encrypted key", ignoreCase = true) == true) {
-                            error = null
-                        }
-                    }
                 }
             }
             AnimatedVisibility(
